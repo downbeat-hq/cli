@@ -1,0 +1,148 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// MaxPingBody is how much of a ping's body Downbeat keeps.
+const MaxPingBody = 10 * 1024
+
+// Pinger sends pings to a check's ping URL. Ping URLs carry their own
+// secret, so no API key is needed.
+type Pinger struct {
+	HTTP      *http.Client
+	UserAgent string
+	// Attempts is how many times a ping is tried when the network fails or
+	// Downbeat answers 5xx or 429. Default 4.
+	Attempts int
+	// Backoff is the wait before the second attempt; it doubles after.
+	// Default 1s.
+	Backoff time.Duration
+}
+
+// NewPinger returns a Pinger with a 10 s timeout per attempt.
+func NewPinger(userAgent string) *Pinger {
+	return &Pinger{HTTP: &http.Client{Timeout: 10 * time.Second}, UserAgent: userAgent}
+}
+
+// Kind is what a ping reports: "start", "success", "fail", "log" or an
+// exit code "0" to "255".
+type Kind string
+
+// ExitCode returns the kind for exit code n; codes outside 0..255 are
+// reported as failure, keeping the low 8 bits like a shell does.
+func ExitCode(n int) Kind {
+	if n < 0 {
+		return "fail"
+	}
+	return Kind(strconv.Itoa(n & 0xff))
+}
+
+// ValidKind reports whether k is a kind Downbeat accepts.
+func ValidKind(k Kind) bool {
+	switch k {
+	case "start", "success", "fail", "log":
+		return true
+	}
+	n, err := strconv.Atoi(string(k))
+	return err == nil && n >= 0 && n <= 255 && strconv.Itoa(n) == string(k)
+}
+
+// PingURL builds the address of a ping of kind k with run id rid.
+func PingURL(base string, k Kind, rid string) (string, error) {
+	u, err := url.Parse(strings.TrimRight(base, "/"))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return "", fmt.Errorf("not a ping URL: %q", base)
+	}
+	if k != "" && k != "success" {
+		u.Path += "/" + string(k)
+	}
+	if rid != "" {
+		q := u.Query()
+		q.Set("rid", rid)
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
+}
+
+// Ping sends one ping and returns once Downbeat has stored it. body may be
+// nil; only its first MaxPingBody bytes are sent.
+func (p *Pinger) Ping(ctx context.Context, pingURL string, k Kind, rid string, body []byte) error {
+	if !ValidKind(k) {
+		return fmt.Errorf("unknown ping kind %q", k)
+	}
+	u, err := PingURL(pingURL, k, rid)
+	if err != nil {
+		return err
+	}
+	if len(body) > MaxPingBody {
+		body = body[len(body)-MaxPingBody:]
+	}
+	attempts := p.Attempts
+	if attempts <= 0 {
+		attempts = 4
+	}
+	wait := p.Backoff
+	if wait <= 0 {
+		wait = time.Second
+	}
+	var last error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("%w (last: %v)", ctx.Err(), last)
+			case <-time.After(wait):
+			}
+			wait *= 2
+		}
+		retry, err := p.once(ctx, u, body)
+		if err == nil {
+			return nil
+		}
+		last = err
+		if !retry {
+			return err
+		}
+	}
+	return last
+}
+
+func (p *Pinger) once(ctx context.Context, u string, body []byte) (retry bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(body))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	if p.UserAgent != "" {
+		req.Header.Set("User-Agent", p.UserAgent)
+	}
+	client := p.HTTP
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ctx.Err() == nil, err
+	}
+	defer resp.Body.Close()
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode <= 299:
+		return false, nil
+	case resp.StatusCode == http.StatusNotFound:
+		return false, fmt.Errorf("ping: unknown ping URL (HTTP 404): was the check deleted?")
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		return true, fmt.Errorf("ping: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	default:
+		return false, fmt.Errorf("ping: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+}
