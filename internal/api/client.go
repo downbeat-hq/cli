@@ -169,12 +169,21 @@ type CheckPatch struct {
 
 // Ping is one stored ping.
 type Ping struct {
+	ID         int64     `json:"id,omitempty"`
 	Kind       string    `json:"kind"`
 	ReceivedAt time.Time `json:"received_at"`
 	ExitCode   *int      `json:"exit_code,omitempty"`
 	DurationMS *int64    `json:"duration_ms,omitempty"`
 	SourceIP   *string   `json:"source_ip,omitempty"`
 	RunID      *string   `json:"run_id,omitempty"`
+	HasBody    bool      `json:"has_body"`
+}
+
+// PingDetail is one ping with the body the job sent.
+type PingDetail struct {
+	Ping
+	Body      string `json:"body"`
+	UserAgent string `json:"user_agent,omitempty"`
 }
 
 // Event is a change between up and down.
@@ -250,6 +259,28 @@ func (c *Client) ListPings(ctx context.Context, id string, limit int) ([]Ping, e
 	}
 	err := c.do(ctx, "GET", fmt.Sprintf("/api/v1/checks/%s/pings?limit=%d", url.PathEscape(id), clampLimit(limit)), nil, &out)
 	return out.Pings, err
+}
+
+// GetPing returns one ping of a check with its body.
+func (c *Client) GetPing(ctx context.Context, checkID string, pingID int64) (*PingDetail, error) {
+	var p PingDetail
+	return &p, c.do(ctx, "GET", fmt.Sprintf("/api/v1/checks/%s/pings/%d", url.PathEscape(checkID), pingID), nil, &p)
+}
+
+// LatestOutput returns the newest ping of a check that carries a body
+// (a run's output or a message), looking at up to the last 100 pings, or
+// a 404 Error when none has one.
+func (c *Client) LatestOutput(ctx context.Context, checkID string) (*PingDetail, error) {
+	pings, err := c.ListPings(ctx, checkID, 100)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range pings {
+		if p.HasBody {
+			return c.GetPing(ctx, checkID, p.ID)
+		}
+	}
+	return nil, &Error{Status: http.StatusNotFound, Message: "none of the last 100 pings has output"}
 }
 
 // ListEvents returns a check's recent up and down events, newest first.

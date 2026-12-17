@@ -91,6 +91,7 @@ downbeat checks pause "nightly backup"
 downbeat checks resume "nightly backup"
 downbeat checks pings "nightly backup" --limit 50
 downbeat checks events "nightly backup"
+downbeat checks output "nightly backup"       # the newest run's captured output
 downbeat checks delete "nightly backup" --yes
 ```
 
@@ -128,6 +129,7 @@ Tools:
 | `list_checks` | checks with status, filter by status or name; down checks first |
 | `get_check` | one check in full |
 | `list_pings`, `list_events` | a check's recent pings, and when it went down or up |
+| `get_output` | what a run sent: the captured output, to see why it failed |
 | `create_check`, `update_check` | make or change a check |
 | `pause_check`, `resume_check` | stop or start watching a check |
 | `delete_check` | delete a check; the agent must repeat its exact name |

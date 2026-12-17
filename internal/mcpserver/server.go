@@ -50,8 +50,11 @@ func New(o Options) *mcp.Server {
 		Description: "One check in full, by name or id, including its ping URL, alert settings and next deadline.",
 		Annotations: read}, h.getCheck)
 	mcp.AddTool(s, &mcp.Tool{Name: "list_pings", Title: "List a check's pings",
-		Description: "Recent pings of a check, newest first: kind, exit code, run time and run id.",
+		Description: "Recent pings of a check, newest first: id, kind, exit code, run time, run id, and has_body when the job sent output (read it with get_output).",
 		Annotations: read}, h.listPings)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_output", Title: "Get a run's output",
+		Description: "What a job sent with a ping: the output that downbeat run captured (its last 10 KB) or a message. Without ping_id, the newest ping that has output. Use it to see why a job failed.",
+		Annotations: read}, h.getOutput)
 	mcp.AddTool(s, &mcp.Tool{Name: "list_events", Title: "List a check's events",
 		Description: "Recent times a check went down (missed, failed, runtime) or came back up, newest first.",
 		Annotations: read}, h.listEvents)
@@ -125,6 +128,15 @@ type historyIn struct {
 
 type pingsOut struct {
 	Pings []api.Ping `json:"pings"`
+}
+
+type outputIn struct {
+	Check  string `json:"check" jsonschema:"the check's name (exact) or id"`
+	PingID int64  `json:"ping_id,omitempty" jsonschema:"a ping's id from list_pings; default the newest ping that has output"`
+}
+
+type outputOut struct {
+	Ping *api.PingDetail `json:"ping"`
 }
 
 type eventsOut struct {
@@ -245,6 +257,23 @@ func (h *handlers) listPings(ctx context.Context, _ *mcp.CallToolRequest, in his
 		pings = []api.Ping{}
 	}
 	return nil, pingsOut{Pings: pings}, err
+}
+
+func (h *handlers) getOutput(ctx context.Context, _ *mcp.CallToolRequest, in outputIn) (*mcp.CallToolResult, outputOut, error) {
+	c, err := h.o.Client.FindCheck(ctx, in.Check)
+	if err != nil {
+		return nil, outputOut{}, err
+	}
+	var p *api.PingDetail
+	if in.PingID > 0 {
+		p, err = h.o.Client.GetPing(ctx, c.ID, in.PingID)
+	} else {
+		p, err = h.o.Client.LatestOutput(ctx, c.ID)
+	}
+	if err != nil {
+		return nil, outputOut{}, err
+	}
+	return nil, outputOut{Ping: p}, nil
 }
 
 func (h *handlers) listEvents(ctx context.Context, _ *mcp.CallToolRequest, in historyIn) (*mcp.CallToolResult, eventsOut, error) {

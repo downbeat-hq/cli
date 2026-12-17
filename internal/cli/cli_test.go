@@ -274,3 +274,30 @@ func TestRunDoesNotWaitForLeftovers(t *testing.T) {
 		t.Fatalf("pings %+v", p)
 	}
 }
+
+func TestChecksOutput(t *testing.T) {
+	needSh(t)
+	f := fake.New()
+	defer f.Close()
+	f.AddCheck("job")
+	runCLI(t, f, nil, "", "run", "--check", "job", "--", "sh", "-c", "echo first run")
+	runCLI(t, f, nil, "", "run", "--check", "job", "--", "sh", "-c", "echo second run; exit 1")
+	r := runCLI(t, f, nil, "", "checks", "output", "job")
+	if r.code != 0 || r.stdout != "second run\n" || !strings.Contains(r.stderr, "exit code 1") {
+		t.Fatalf("%+v", r)
+	}
+	// The first run's finish is ping 2.
+	if r := runCLI(t, f, nil, "", "checks", "output", "job", "--ping", "2"); r.code != 0 || r.stdout != "first run\n" {
+		t.Fatalf("%+v", r)
+	}
+	if r := runCLI(t, f, nil, "", "checks", "output", "job", "--ping", "99"); r.code != 1 || !strings.Contains(r.stderr, "ping not found") {
+		t.Fatalf("%+v", r)
+	}
+	if r := runCLI(t, f, nil, "", "checks", "pings", "job"); !strings.Contains(r.stdout, "OUTPUT") || !strings.Contains(r.stdout, "yes") {
+		t.Fatalf("%+v", r)
+	}
+	f.AddCheck("quiet")
+	if r := runCLI(t, f, nil, "", "checks", "output", "quiet"); r.code != 1 || !strings.Contains(r.stderr, "none of the last 100") {
+		t.Fatalf("%+v", r)
+	}
+}

@@ -331,6 +331,16 @@ func TestRun(t *testing.T) {
 	if e := events(t, c.ID); len(e) == 0 || e[0].Kind != "down" || e[0].Reason != "failed" {
 		t.Fatalf("events %s", js(e))
 	}
+	// The output went with the exit code and reads back.
+	if !p[0].HasBody {
+		t.Fatalf("fail ping has no body: %s", js(p[0]))
+	}
+	if r := ok(t, cli(t, nil, "", "checks", "output", c.ID)); !strings.Contains(r.stdout, "boom") {
+		t.Fatalf("output %+v", r)
+	}
+	if r := ok(t, cli(t, nil, "", "checks", "output", c.ID, "--ping", fmt.Sprint(p[0].ID), "--json")); !strings.Contains(r.stdout, `"body": "boom`) {
+		t.Fatalf("output --json %+v", r)
+	}
 
 	// Recovery.
 	ok(t, cli(t, nil, "", "run", "--check", c.ID, "--", "true"))
@@ -525,11 +535,11 @@ func TestMCP(t *testing.T) {
 	}
 
 	ro := connect("--read-only")
-	if got := tools(ro); !slices.Equal(got, []string{"get_check", "list_checks", "list_events", "list_pings", "whoami"}) {
+	if got := tools(ro); !slices.Equal(got, []string{"get_check", "get_output", "list_checks", "list_events", "list_pings", "whoami"}) {
 		t.Fatalf("read-only tools %v", got)
 	}
 	cs := connect()
-	if got := tools(cs); len(got) != 11 {
+	if got := tools(cs); len(got) != 12 {
 		t.Fatalf("tools %v", got)
 	}
 
@@ -594,6 +604,11 @@ func TestMCP(t *testing.T) {
 	call(ro, "list_pings", map[string]any{"check": n, "limit": 2}, false, &lp)
 	if len(lp.Pings) != 2 {
 		t.Fatalf("list_pings %+v", lp)
+	}
+	var outp struct{ Ping api.PingDetail }
+	call(ro, "get_output", map[string]any{"check": n}, false, &outp)
+	if outp.Ping.Body != "agent gave up" {
+		t.Fatalf("get_output %+v", outp)
 	}
 	var le struct{ Events []api.Event }
 	call(ro, "list_events", map[string]any{"check": n}, false, &le)

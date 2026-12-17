@@ -21,6 +21,7 @@ const Key = "dbk_test"
 
 // Ping is one ping the fake received.
 type Ping struct {
+	ID      int64
 	CheckID string
 	Kind    string // start, success, fail, log or an exit code
 	RunID   string
@@ -65,6 +66,7 @@ func New() *Server {
 		w.WriteHeader(204)
 	})))
 	mux.HandleFunc("GET /api/v1/checks/{id}/pings", s.auth(s.withCheck(s.listPings)))
+	mux.HandleFunc("GET /api/v1/checks/{id}/pings/{ping}", s.auth(s.withCheck(s.getPing)))
 	mux.HandleFunc("GET /api/v1/checks/{id}/events", s.auth(s.withCheck(func(w http.ResponseWriter, r *http.Request, c *api.Check) {
 		write(w, 200, map[string]any{"events": []api.Event{{Kind: "down", Reason: "failed", At: time.Unix(1700000000, 0).UTC()}}})
 	})))
@@ -223,21 +225,37 @@ func (s *Server) listPings(w http.ResponseWriter, r *http.Request, c *api.Check)
 		if p.CheckID != c.ID {
 			continue
 		}
-		ap := api.Ping{Kind: p.Kind, ReceivedAt: time.Unix(1700000000, 0).UTC()}
-		if n, err := strconv.Atoi(p.Kind); err == nil {
-			ap.ExitCode = &n
-			ap.Kind = "success"
-			if n != 0 {
-				ap.Kind = "fail"
-			}
-		}
-		if p.RunID != "" {
-			rid := p.RunID
-			ap.RunID = &rid
-		}
+		ap := toAPI(p)
 		out = append(out, ap)
 	}
 	write(w, 200, map[string]any{"pings": out})
+}
+
+func toAPI(p Ping) api.Ping {
+	ap := api.Ping{ID: p.ID, Kind: p.Kind, ReceivedAt: time.Unix(1700000000, 0).UTC(), HasBody: p.Body != ""}
+	if n, err := strconv.Atoi(p.Kind); err == nil {
+		ap.ExitCode = &n
+		ap.Kind = "success"
+		if n != 0 {
+			ap.Kind = "fail"
+		}
+	}
+	if p.RunID != "" {
+		rid := p.RunID
+		ap.RunID = &rid
+	}
+	return ap
+}
+
+func (s *Server) getPing(w http.ResponseWriter, r *http.Request, c *api.Check) {
+	id, _ := strconv.ParseInt(r.PathValue("ping"), 10, 64)
+	for _, p := range s.pings {
+		if p.ID == id && p.CheckID == c.ID {
+			write(w, 200, api.PingDetail{Ping: toAPI(p), Body: p.Body, UserAgent: "test"})
+			return
+		}
+	}
+	write(w, 404, map[string]string{"error": "ping not found"})
 }
 
 func (s *Server) ping(w http.ResponseWriter, r *http.Request) {
@@ -258,7 +276,7 @@ func (s *Server) ping(w http.ResponseWriter, r *http.Request) {
 		kind = "success"
 	}
 	body, _ := io.ReadAll(r.Body)
-	s.pings = append(s.pings, Ping{CheckID: id, Kind: kind, RunID: r.URL.Query().Get("rid"), Body: string(body), Method: r.Method})
+	s.pings = append(s.pings, Ping{ID: int64(len(s.pings) + 1), CheckID: id, Kind: kind, RunID: r.URL.Query().Get("rid"), Body: string(body), Method: r.Method})
 	if c, ok := s.checks[id]; ok {
 		switch {
 		case kind == "start":
