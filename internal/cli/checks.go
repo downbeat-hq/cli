@@ -23,6 +23,8 @@ Subcommands:
   resume CHECK             expect pings again
   delete CHECK [--yes]     delete a check and its history
   pings CHECK [--limit N]  recent pings
+  output CHECK [--ping ID] what the job sent with its newest ping that has
+                           output (a run's output, a message), or with ping ID
   events CHECK [--limit N] recent up and down changes
 
 CHECK is a check's name or id. Needs DOWNBEAT_API_KEY: reading needs a
@@ -57,6 +59,8 @@ func cmdChecks(ctx context.Context, args []string, env Env) error {
 		return checksHistory(ctx, rest, env, "pings")
 	case "events":
 		return checksHistory(ctx, rest, env, "events")
+	case "output", "logs":
+		return checksOutput(ctx, rest, env)
 	}
 	return usagef("unknown checks subcommand %q (see downbeat checks --help)", sub)
 }
@@ -390,7 +394,7 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 		if *asJSON {
 			return printJSON(env.Stdout, map[string]any{"pings": pings})
 		}
-		fmt.Fprintln(tw, "TIME\tKIND\tEXIT\tRUN TIME\tRUN ID")
+		fmt.Fprintln(tw, "ID\tTIME\tKIND\tEXIT\tRUN TIME\tRUN ID\tOUTPUT")
 		for _, p := range pings {
 			exit, dur, rid := "-", "-", "-"
 			if p.ExitCode != nil {
@@ -402,7 +406,11 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 			if p.RunID != nil && *p.RunID != "" {
 				rid = *p.RunID
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", p.ReceivedAt.Local().Format(time.DateTime), p.Kind, exit, dur, rid)
+			out := "-"
+			if p.HasBody {
+				out = "yes"
+			}
+			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.ReceivedAt.Local().Format(time.DateTime), p.Kind, exit, dur, rid, out)
 		}
 		return tw.Flush()
 	}
@@ -418,4 +426,46 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", e.At.Local().Format(time.DateTime), e.Kind, e.Reason)
 	}
 	return tw.Flush()
+}
+
+func checksOutput(ctx context.Context, args []string, env Env) error {
+	fs := newFlags("checks output", `Usage: downbeat checks output CHECK [--ping ID] [--json]
+
+Prints what the job sent with a ping: the output downbeat run captured
+(its last 10 KB) or a message. Without --ping, the newest ping that has
+one. Ping ids are in "downbeat checks pings CHECK".
+`, env)
+	asJSON, baseURL := common(fs)
+	pingID := fs.Int64("ping", 0, "the ping's id (default: the newest with output)")
+	ref, err := oneCheck(fs, args)
+	if err != nil {
+		return err
+	}
+	c := client(env, *baseURL)
+	found, err := c.FindCheck(ctx, ref)
+	if err != nil {
+		return err
+	}
+	var p *api.PingDetail
+	if *pingID > 0 {
+		p, err = c.GetPing(ctx, found.ID, *pingID)
+	} else {
+		p, err = c.LatestOutput(ctx, found.ID)
+	}
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env.Stdout, p)
+	}
+	what := p.Kind
+	if p.ExitCode != nil {
+		what = fmt.Sprintf("exit code %d", *p.ExitCode)
+	}
+	fmt.Fprintf(env.Stderr, "# %s, ping %d, %s\n", what, p.ID, p.ReceivedAt.Local().Format(time.DateTime))
+	fmt.Fprint(env.Stdout, p.Body)
+	if p.Body != "" && !strings.HasSuffix(p.Body, "\n") {
+		fmt.Fprintln(env.Stdout)
+	}
+	return nil
 }

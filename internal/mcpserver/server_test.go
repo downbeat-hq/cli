@@ -76,7 +76,7 @@ func TestTools(t *testing.T) {
 	defer f.Close()
 	cs := connect(t, f, false)
 
-	want := []string{"create_check", "delete_check", "get_check", "list_checks", "list_events", "list_pings",
+	want := []string{"create_check", "delete_check", "get_check", "get_output", "list_checks", "list_events", "list_pings",
 		"pause_check", "report_run", "resume_check", "update_check", "whoami"}
 	if got := toolNames(t, cs); !slices.Equal(got, want) {
 		t.Fatalf("tools %v", got)
@@ -135,6 +135,12 @@ func TestTools(t *testing.T) {
 	if len(pings.Pings) != 2 || *pings.Pings[0].ExitCode != 2 {
 		t.Fatalf("pings %+v", pings)
 	}
+	var out struct{ Ping api.PingDetail }
+	call(t, cs, "get_output", map[string]any{"check": "agent: refactor"}, false, &out)
+	if out.Ping.Body != "tests failed" || *out.Ping.ExitCode != 2 {
+		t.Fatalf("get_output %+v", out)
+	}
+	call(t, cs, "get_output", map[string]any{"check": "agent: refactor", "ping_id": 99}, true, nil)
 	var events struct{ Events []api.Event }
 	call(t, cs, "list_events", map[string]any{"check": "agent: refactor"}, false, &events)
 	if len(events.Events) != 1 {
@@ -176,7 +182,7 @@ func TestReadOnly(t *testing.T) {
 	f := fake.New()
 	defer f.Close()
 	cs := connect(t, f, true)
-	want := []string{"get_check", "list_checks", "list_events", "list_pings", "whoami"}
+	want := []string{"get_check", "get_output", "list_checks", "list_events", "list_pings", "whoami"}
 	if got := toolNames(t, cs); !slices.Equal(got, want) {
 		t.Fatalf("tools %v", got)
 	}
