@@ -1,0 +1,421 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"flag"
+	"fmt"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/downbeat-hq/cli/internal/api"
+)
+
+const checksUsage = `Usage: downbeat checks SUBCOMMAND [flags]
+
+Subcommands:
+  list                     all checks with their status
+  get CHECK                one check, with its ping URL
+  create --name NAME (--cron EXPR | --every DURATION) [flags]
+  update CHECK [flags]     change only the flags given
+  pause CHECK              stop expecting pings and alerting
+  resume CHECK             expect pings again
+  delete CHECK [--yes]     delete a check and its history
+  pings CHECK [--limit N]  recent pings
+  events CHECK [--limit N] recent up and down changes
+
+CHECK is a check's name or id. Needs DOWNBEAT_API_KEY: reading needs a
+viewer key, the rest an editor key. Add --json for machine-readable output.
+`
+
+func cmdChecks(ctx context.Context, args []string, env Env) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprint(env.Stderr, checksUsage)
+		if len(args) == 0 {
+			return exitError{2}
+		}
+		return nil
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "list", "ls":
+		return checksList(ctx, rest, env)
+	case "get", "show":
+		return checksGet(ctx, rest, env)
+	case "create", "new":
+		return checksSave(ctx, rest, env, true)
+	case "update", "edit":
+		return checksSave(ctx, rest, env, false)
+	case "pause":
+		return checksPause(ctx, rest, env, true)
+	case "resume":
+		return checksPause(ctx, rest, env, false)
+	case "delete", "rm":
+		return checksDelete(ctx, rest, env)
+	case "pings":
+		return checksHistory(ctx, rest, env, "pings")
+	case "events":
+		return checksHistory(ctx, rest, env, "events")
+	}
+	return usagef("unknown checks subcommand %q (see downbeat checks --help)", sub)
+}
+
+// common adds --json and --url and returns them.
+func common(fs *flag.FlagSet) (asJSON *bool, baseURL *string) {
+	asJSON = fs.Bool("json", false, "print JSON")
+	baseURL = fs.String("url", "", "Downbeat address (env DOWNBEAT_URL)")
+	return
+}
+
+// oneCheck parses fs and returns the single CHECK argument.
+func oneCheck(fs *flag.FlagSet, args []string) (string, error) {
+	pos, err := parse(fs, args)
+	if err != nil {
+		return "", err
+	}
+	if len(pos) != 1 {
+		fs.Usage()
+		return "", exitError{2}
+	}
+	return pos[0], nil
+}
+
+func checksList(ctx context.Context, args []string, env Env) error {
+	fs := newFlags("checks list", "Usage: downbeat checks list [--json]\n", env)
+	asJSON, baseURL := common(fs)
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	checks, err := client(env, *baseURL).ListChecks(ctx)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env.Stdout, map[string]any{"checks": checks})
+	}
+	if len(checks) == 0 {
+		fmt.Fprintln(env.Stdout, "No checks yet. Make one with: downbeat checks create --name NAME --cron '0 3 * * *'")
+		return nil
+	}
+	tw := tabwriter.NewWriter(env.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tSTATUS\tSCHEDULE\tLAST PING\tID")
+	now := time.Now()
+	for _, c := range checks {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", c.Name, c.Status, schedule(&c), ago(c.LastPingAt, now), c.ID)
+	}
+	return tw.Flush()
+}
+
+func schedule(c *api.Check) string {
+	if c.Cron != "" {
+		if c.TimeZone != "" && c.TimeZone != "UTC" {
+			return c.Cron + " (" + c.TimeZone + ")"
+		}
+		return c.Cron
+	}
+	if c.IntervalSeconds > 0 {
+		return "every " + FormatSeconds(c.IntervalSeconds)
+	}
+	return "-"
+}
+
+func ago(t *time.Time, now time.Time) string {
+	if t == nil {
+		return "never"
+	}
+	d := now.Sub(*t)
+	switch {
+	case d < 0:
+		d = 0
+	case d >= time.Hour:
+		d = d.Truncate(time.Minute)
+	}
+	return FormatSeconds(int64(d/time.Second)) + " ago"
+}
+
+func checksGet(ctx context.Context, args []string, env Env) error {
+	fs := newFlags("checks get", "Usage: downbeat checks get CHECK [--json]\n", env)
+	asJSON, baseURL := common(fs)
+	ref, err := oneCheck(fs, args)
+	if err != nil {
+		return err
+	}
+	c, err := client(env, *baseURL).FindCheck(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env.Stdout, c)
+	}
+	printCheck(env, c)
+	return nil
+}
+
+func printCheck(env Env, c *api.Check) {
+	tw := tabwriter.NewWriter(env.Stdout, 0, 4, 2, ' ', 0)
+	row := func(k, v string) { fmt.Fprintf(tw, "%s\t%s\n", k, v) }
+	row("Name", c.Name)
+	row("ID", c.ID)
+	row("Status", c.Status)
+	row("Schedule", schedule(c))
+	row("Grace", FormatSeconds(c.GraceSeconds))
+	if c.MaxRuntimeSeconds > 0 {
+		row("Max run time", FormatSeconds(c.MaxRuntimeSeconds))
+	}
+	row("Ping URL", c.PingURL)
+	if len(c.AlertEmails) > 0 {
+		row("Alert emails", strings.Join(c.AlertEmails, ", "))
+	}
+	if len(c.ChannelIDs) > 0 {
+		ids := int64List(c.ChannelIDs)
+		row("Channels", ids.String())
+	}
+	now := time.Now()
+	row("Last ping", ago(c.LastPingAt, now))
+	if c.NextDeadline != nil {
+		row("Next deadline", c.NextDeadline.Local().Format(time.RFC3339))
+	}
+	if k := c.Kubernetes; k != nil {
+		row("CronJob", fmt.Sprintf("%s/%s on %s", k.Namespace, k.Name, k.Cluster))
+	}
+	tw.Flush()
+}
+
+const saveUsage = `Usage: downbeat checks create --name NAME (--cron EXPR | --every DURATION) [flags]
+       downbeat checks update CHECK [flags]
+
+Durations look like 90s, 10m, 2h or 1d. On update only the flags given
+change; --email and --channel replace the whole list ("" for none).
+`
+
+func checksSave(ctx context.Context, args []string, env Env, create bool) error {
+	name := "checks update"
+	if create {
+		name = "checks create"
+	}
+	fs := newFlags(name, saveUsage, env)
+	asJSON, baseURL := common(fs)
+	var (
+		emails   stringList
+		channels int64List
+	)
+	nameF := fs.String("name", "", "what the job is")
+	cron := fs.String("cron", "", "cron expression, e.g. '0 3 * * *' or @daily")
+	every := fs.String("every", "", "expected time between pings instead of a cron schedule, e.g. 1h")
+	tz := fs.String("tz", "", "IANA time zone of the cron expression (default UTC)")
+	grace := fs.String("grace", "", "how late a ping may be before the check goes down (default 5m)")
+	maxRun := fs.String("max-runtime", "", "longest a run may take after its start ping; 0 for no limit")
+	fs.Var(&emails, "email", "address that gets alerts; repeat or comma-separate")
+	fs.Var(&channels, "channel", "alert channel id; repeat or comma-separate")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if *cron != "" && *every != "" {
+		return usagef("give --cron or --every, not both")
+	}
+	var everyS, graceS, maxS int64
+	for _, d := range []struct {
+		flag string
+		in   *string
+		out  *int64
+	}{{"every", every, &everyS}, {"grace", grace, &graceS}, {"max-runtime", maxRun, &maxS}} {
+		if set[d.flag] {
+			if *d.out, err = ParseSeconds(*d.in); err != nil {
+				return usagef("--%s: %v", d.flag, err)
+			}
+		}
+	}
+	c := client(env, *baseURL)
+	var out *api.Check
+	if create {
+		if len(pos) != 0 {
+			return usagef("unexpected %q: create takes no CHECK argument", pos[0])
+		}
+		if *nameF == "" || (*cron == "" && *every == "") {
+			fs.Usage()
+			return exitError{2}
+		}
+		n := api.NewCheck{
+			Name: *nameF, Cron: *cron, IntervalSeconds: everyS, TimeZone: *tz,
+			MaxRuntimeSeconds: maxS, AlertEmails: emails, ChannelIDs: channels,
+		}
+		if set["grace"] {
+			n.GraceSeconds = &graceS
+		}
+		if out, err = c.CreateCheck(ctx, n); err != nil {
+			return err
+		}
+	} else {
+		if len(pos) != 1 {
+			fs.Usage()
+			return exitError{2}
+		}
+		var p api.CheckPatch
+		if set["name"] {
+			p.Name = nameF
+		}
+		if set["cron"] {
+			p.Cron = cron
+		}
+		if set["every"] {
+			p.IntervalSeconds = &everyS
+		}
+		if set["tz"] {
+			p.TimeZone = tz
+		}
+		if set["grace"] {
+			p.GraceSeconds = &graceS
+		}
+		if set["max-runtime"] {
+			p.MaxRuntimeSeconds = &maxS
+		}
+		if set["email"] {
+			e := []string(emails)
+			if e == nil {
+				e = []string{}
+			}
+			p.AlertEmails = &e
+		}
+		if set["channel"] {
+			ch := []int64(channels)
+			if ch == nil {
+				ch = []int64{}
+			}
+			p.ChannelIDs = &ch
+		}
+		changes := 0
+		for k := range set {
+			if k != "json" && k != "url" {
+				changes++
+			}
+		}
+		if changes == 0 {
+			return usagef("nothing to change: give flags such as --cron, --grace or --name")
+		}
+		found, err := c.FindCheck(ctx, pos[0])
+		if err != nil {
+			return err
+		}
+		if out, err = c.UpdateCheck(ctx, found.ID, p); err != nil {
+			return err
+		}
+	}
+	if *asJSON {
+		return printJSON(env.Stdout, out)
+	}
+	printCheck(env, out)
+	return nil
+}
+
+func checksPause(ctx context.Context, args []string, env Env, pause bool) error {
+	verb := "resume"
+	if pause {
+		verb = "pause"
+	}
+	fs := newFlags("checks "+verb, "Usage: downbeat checks "+verb+" CHECK [--json]\n", env)
+	asJSON, baseURL := common(fs)
+	ref, err := oneCheck(fs, args)
+	if err != nil {
+		return err
+	}
+	c := client(env, *baseURL)
+	found, err := c.FindCheck(ctx, ref)
+	if err != nil {
+		return err
+	}
+	out, err := c.PauseCheck(ctx, found.ID, pause)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env.Stdout, out)
+	}
+	fmt.Fprintf(env.Stdout, "%s: %s\n", out.Name, out.Status)
+	return nil
+}
+
+func checksDelete(ctx context.Context, args []string, env Env) error {
+	fs := newFlags("checks delete", "Usage: downbeat checks delete CHECK [--yes]\n\nDeletes the check with its pings and events; its ping URL stops working. This cannot be undone.\n", env)
+	_, baseURL := common(fs)
+	yes := fs.Bool("yes", false, "do not ask")
+	ref, err := oneCheck(fs, args)
+	if err != nil {
+		return err
+	}
+	c := client(env, *baseURL)
+	found, err := c.FindCheck(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if !*yes {
+		if !env.IsTerminal {
+			return usagef("not deleting %q without --yes", found.Name)
+		}
+		fmt.Fprintf(env.Stderr, "Delete %q (%s) with all its history? Type its name to confirm: ", found.Name, found.ID)
+		line, _ := bufio.NewReader(env.Stdin).ReadString('\n')
+		if strings.TrimSpace(line) != found.Name {
+			return fmt.Errorf("not deleted")
+		}
+	}
+	if err := c.DeleteCheck(ctx, found.ID); err != nil {
+		return err
+	}
+	fmt.Fprintf(env.Stdout, "Deleted %s.\n", found.Name)
+	return nil
+}
+
+func checksHistory(ctx context.Context, args []string, env Env, what string) error {
+	fs := newFlags("checks "+what, "Usage: downbeat checks "+what+" CHECK [--limit N] [--json]\n", env)
+	asJSON, baseURL := common(fs)
+	limit := fs.Int("limit", 20, "how many, newest first (1-100)")
+	ref, err := oneCheck(fs, args)
+	if err != nil {
+		return err
+	}
+	c := client(env, *baseURL)
+	found, err := c.FindCheck(ctx, ref)
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(env.Stdout, 0, 4, 2, ' ', 0)
+	if what == "pings" {
+		pings, err := c.ListPings(ctx, found.ID, *limit)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(env.Stdout, map[string]any{"pings": pings})
+		}
+		fmt.Fprintln(tw, "TIME\tKIND\tEXIT\tRUN TIME\tRUN ID")
+		for _, p := range pings {
+			exit, dur, rid := "-", "-", "-"
+			if p.ExitCode != nil {
+				exit = fmt.Sprint(*p.ExitCode)
+			}
+			if p.DurationMS != nil {
+				dur = (time.Duration(*p.DurationMS) * time.Millisecond).Round(time.Millisecond).String()
+			}
+			if p.RunID != nil && *p.RunID != "" {
+				rid = *p.RunID
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", p.ReceivedAt.Local().Format(time.DateTime), p.Kind, exit, dur, rid)
+		}
+		return tw.Flush()
+	}
+	events, err := c.ListEvents(ctx, found.ID, *limit)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env.Stdout, map[string]any{"events": events})
+	}
+	fmt.Fprintln(tw, "TIME\tKIND\tREASON")
+	for _, e := range events {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", e.At.Local().Format(time.DateTime), e.Kind, e.Reason)
+	}
+	return tw.Flush()
+}

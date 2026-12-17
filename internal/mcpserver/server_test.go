@@ -1,0 +1,183 @@
+package mcpserver_test
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/downbeat-hq/cli/internal/api"
+	"github.com/downbeat-hq/cli/internal/fake"
+	"github.com/downbeat-hq/cli/internal/mcpserver"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func connect(t *testing.T, f *fake.Server, readOnly bool) *mcp.ClientSession {
+	t.Helper()
+	ctx := context.Background()
+	p := api.NewPinger("test")
+	p.Backoff = time.Millisecond
+	s := mcpserver.New(mcpserver.Options{Client: api.New(f.URL, fake.Key, "test"), Pinger: p, Version: "test", ReadOnly: readOnly})
+	st, ct := mcp.NewInMemoryTransports()
+	if _, err := s.Connect(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cs.Close() })
+	return cs
+}
+
+// call calls a tool and decodes its structured result into out. It fails
+// the test unless the tool's error state is wantErr.
+func call(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any, wantErr bool, out any) string {
+	t.Helper()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	var text string
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			text += tc.Text
+		}
+	}
+	if res.IsError != wantErr {
+		t.Fatalf("%s: IsError=%v: %s", name, res.IsError, text)
+	}
+	if out != nil && !wantErr {
+		b, _ := json.Marshal(res.StructuredContent)
+		if err := json.Unmarshal(b, out); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	return text
+}
+
+func toolNames(t *testing.T, cs *mcp.ClientSession) []string {
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, tl := range res.Tools {
+		names = append(names, tl.Name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func TestTools(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	cs := connect(t, f, false)
+
+	want := []string{"create_check", "delete_check", "get_check", "list_checks", "list_events", "list_pings",
+		"pause_check", "report_run", "resume_check", "update_check", "whoami"}
+	if got := toolNames(t, cs); !slices.Equal(got, want) {
+		t.Fatalf("tools %v", got)
+	}
+
+	var created struct{ Check api.Check }
+	call(t, cs, "create_check", map[string]any{"name": "agent: refactor", "interval_seconds": 3600, "grace_seconds": 120}, false, &created)
+	if created.Check.IntervalSeconds != 3600 || created.Check.GraceSeconds != 120 {
+		t.Fatalf("created %+v", created.Check)
+	}
+	call(t, cs, "create_check", map[string]any{"name": "neither"}, true, nil)
+
+	var list struct {
+		Checks []mcpserver.CheckSummary
+		Counts map[string]int
+	}
+	f.AddCheck("nightly backup")
+	call(t, cs, "list_checks", map[string]any{"search": "BACKUP"}, false, &list)
+	if len(list.Checks) != 1 || list.Checks[0].Name != "nightly backup" || list.Counts["new"] != 2 {
+		t.Fatalf("list %+v", list)
+	}
+	var all struct {
+		Checks  []mcpserver.CheckSummary
+		Matched int
+	}
+	call(t, cs, "list_checks", map[string]any{"limit": 1}, false, &all)
+	if len(all.Checks) != 1 || all.Matched != 2 {
+		t.Fatalf("list %+v", list)
+	}
+
+	// A long run: start returns a run id, the finish uses it.
+	var rep struct {
+		Check, Sent string
+		RunID       string `json:"run_id"`
+	}
+	call(t, cs, "report_run", map[string]any{"check": "agent: refactor", "event": "start"}, false, &rep)
+	if rep.Sent != "start" || rep.RunID == "" {
+		t.Fatalf("start %+v", rep)
+	}
+	rid := rep.RunID
+	call(t, cs, "report_run", map[string]any{"check": created.Check.ID, "event": "exit_code", "exit_code": 2, "run_id": rid, "message": "tests failed"}, false, &rep)
+	p := f.Pings()
+	if len(p) != 2 || p[0].Kind != "start" || p[1].Kind != "2" || p[1].RunID != rid || p[1].Body != "tests failed" {
+		t.Fatalf("pings %+v", p)
+	}
+	call(t, cs, "report_run", map[string]any{"check": "agent: refactor", "event": "exit_code"}, true, nil)
+	call(t, cs, "report_run", map[string]any{"check": "agent: refactor", "event": "done"}, true, nil)
+
+	var got struct{ Check api.Check }
+	call(t, cs, "get_check", map[string]any{"check": "agent: refactor"}, false, &got)
+	if got.Check.Status != "down" {
+		t.Fatalf("status %q", got.Check.Status)
+	}
+	var pings struct{ Pings []api.Ping }
+	call(t, cs, "list_pings", map[string]any{"check": "agent: refactor", "limit": 5}, false, &pings)
+	if len(pings.Pings) != 2 || *pings.Pings[0].ExitCode != 2 {
+		t.Fatalf("pings %+v", pings)
+	}
+	var events struct{ Events []api.Event }
+	call(t, cs, "list_events", map[string]any{"check": "agent: refactor"}, false, &events)
+	if len(events.Events) != 1 {
+		t.Fatalf("events %+v", events)
+	}
+
+	got = struct{ Check api.Check }{}
+	call(t, cs, "update_check", map[string]any{"check": "agent: refactor", "cron": "*/5 * * * *", "alert_emails": []string{}}, false, &got)
+	if got.Check.Cron != "*/5 * * * *" || got.Check.IntervalSeconds != 0 {
+		t.Fatalf("updated %+v", got.Check)
+	}
+	call(t, cs, "update_check", map[string]any{"check": "agent: refactor"}, true, nil)
+	call(t, cs, "pause_check", map[string]any{"check": "agent: refactor"}, false, &got)
+	if got.Check.Status != "paused" {
+		t.Fatal("not paused")
+	}
+	call(t, cs, "resume_check", map[string]any{"check": "agent: refactor"}, false, &got)
+
+	// Delete needs the exact name.
+	if msg := call(t, cs, "delete_check", map[string]any{"check": "agent: refactor", "confirm_name": "agent"}, true, nil); !strings.Contains(msg, "confirm_name") {
+		t.Fatalf("delete message %q", msg)
+	}
+	call(t, cs, "delete_check", map[string]any{"check": "agent: refactor", "confirm_name": "agent: refactor"}, false, nil)
+	if f.Check(created.Check.ID) != nil {
+		t.Fatal("not deleted")
+	}
+	if msg := call(t, cs, "get_check", map[string]any{"check": "agent: refactor"}, true, nil); !strings.Contains(msg, "no check named") {
+		t.Fatalf("message %q", msg)
+	}
+
+	var me struct{ Me api.Me }
+	call(t, cs, "whoami", nil, false, &me)
+	if me.Me.Role != "editor" {
+		t.Fatalf("me %+v", me)
+	}
+}
+
+func TestReadOnly(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	cs := connect(t, f, true)
+	want := []string{"get_check", "list_checks", "list_events", "list_pings", "whoami"}
+	if got := toolNames(t, cs); !slices.Equal(got, want) {
+		t.Fatalf("tools %v", got)
+	}
+}

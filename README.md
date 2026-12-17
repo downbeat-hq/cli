@@ -1,0 +1,160 @@
+# downbeat
+
+The command line for [Downbeat](https://downbeat.sh), the monitor for
+scheduled jobs. One binary that:
+
+- **wraps a job** (`downbeat run -- COMMAND`) and reports its start, exit
+  code, run time and the tail of its output;
+- **manages checks** through the Downbeat API (`downbeat checks ...`);
+- **serves Downbeat to AI agents** over the Model Context Protocol
+  (`downbeat mcp`), so an agent can look after checks and report its own
+  long runs.
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/downbeat-hq/cli/main/install.sh | sh
+```
+
+Or download an archive for your platform (Linux, macOS, Windows, FreeBSD)
+from [Releases](https://github.com/downbeat-hq/cli/releases) and check it
+against `SHA256SUMS`.
+
+## Set up
+
+Make an API key in Downbeat under **Settings → Service accounts** and put it
+in the environment:
+
+```sh
+export DOWNBEAT_API_KEY=dbk_...
+downbeat whoami
+```
+
+| Variable | Purpose |
+| --- | --- |
+| `DOWNBEAT_API_KEY` | API key of a service account. Reading needs a viewer key, changing checks an editor key. |
+| `DOWNBEAT_URL` | Downbeat address, default `https://app.downbeat.sh`. |
+| `DOWNBEAT_CHECK` | Default check (name or id) for `run` and `ping`. |
+| `DOWNBEAT_PING_URL` | Default ping URL for `run` and `ping`. Needs no API key. |
+
+## Wrap a job
+
+```sh
+downbeat run --check "nightly backup" -- /usr/local/bin/backup.sh --full
+```
+
+`run` sends a start ping, runs the command with its own stdin, stdout and
+stderr, then sends the exit code with the last 10 KB of output. Downbeat
+measures the run time between the two and alerts when the job fails, runs
+longer than the check's maximum run time, or does not run at all.
+`downbeat` exits with the command's exit status.
+
+The job always runs, even when Downbeat cannot be reached: pings are
+retried for a while, and if they still fail a warning goes to stderr.
+
+In a crontab, a ping URL needs no API key:
+
+```cron
+0 3 * * * DOWNBEAT_PING_URL=https://ping.downbeat.sh/ping/KEY downbeat run -- /usr/local/bin/backup.sh
+```
+
+| Flag | |
+| --- | --- |
+| `--check NAME` | the check, by name or id (needs `DOWNBEAT_API_KEY`) |
+| `--ping-url URL` | the check's ping URL instead |
+| `--timeout 2h` | stop the command after this long and report failure |
+| `--rid ID` | run id for both pings (default random) |
+| `--no-start` | no start ping, so no run time |
+| `--no-output` | send none of the output to Downbeat |
+
+SIGTERM and SIGHUP are passed on to the command. A command that cannot be
+started is reported as exit code 127 (126 when not executable), like a
+shell does.
+
+To send pings yourself:
+
+```sh
+downbeat ping start --check "nightly backup" --rid "$RUN"
+./backup.sh; downbeat ping $? --check "nightly backup" --rid "$RUN"
+dmesg | tail | downbeat ping log --check "nightly backup" -m -
+```
+
+## Manage checks
+
+```sh
+downbeat checks list
+downbeat checks create --name "nightly backup" --cron "0 3 * * *" --tz Europe/Berlin --grace 10m --max-runtime 1h --email ops@example.com
+downbeat checks create --name "queue worker" --every 5m
+downbeat checks get "nightly backup"          # includes the ping URL
+downbeat checks update "nightly backup" --grace 30m
+downbeat checks pause "nightly backup"
+downbeat checks resume "nightly backup"
+downbeat checks pings "nightly backup" --limit 50
+downbeat checks events "nightly backup"
+downbeat checks delete "nightly backup" --yes
+```
+
+Checks are named by exact name or by id. Add `--json` for output a script
+can read. Durations are written `90s`, `10m`, `2h` or `1d`.
+
+## Use it from an AI agent (MCP)
+
+`downbeat mcp` speaks MCP over stdin and stdout. Add it to your agent's
+MCP settings, for example in Claude Code:
+
+```sh
+claude mcp add downbeat --env DOWNBEAT_API_KEY=dbk_... -- downbeat mcp
+```
+
+or in a JSON MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "downbeat": {
+      "command": "downbeat",
+      "args": ["mcp"],
+      "env": { "DOWNBEAT_API_KEY": "dbk_..." }
+    }
+  }
+}
+```
+
+Tools:
+
+| Tool | Does |
+| --- | --- |
+| `whoami` | the key's account and role |
+| `list_checks` | checks with status, filter by status or name; down checks first |
+| `get_check` | one check in full |
+| `list_pings`, `list_events` | a check's recent pings, and when it went down or up |
+| `create_check`, `update_check` | make or change a check |
+| `pause_check`, `resume_check` | stop or start watching a check |
+| `delete_check` | delete a check; the agent must repeat its exact name |
+| `report_run` | ping a check: `start` returns a run id; `success`, `fail` or `exit_code` with that id finishes the run; `log` stores a message |
+
+An agent can report its own long task: create an interval check once,
+call `report_run` with `start` before the work and with `success` or `fail`
+after it, and Downbeat alerts you if the agent fails or never finishes.
+
+`downbeat mcp --read-only` offers only the tools that read. A viewer key
+does the same on the server side.
+
+## Build from source
+
+Needs Go (the version in `go.mod`).
+
+```sh
+go build ./cmd/downbeat
+go test ./...
+```
+
+## Releases
+
+Raising the version in `VERSION` and merging to `main` publishes release
+`vX.Y.Z` with archives for every platform (see
+`.github/workflows/release.yml`).
+
+## License
+
+Apache 2.0, see [LICENSE](LICENSE).

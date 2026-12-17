@@ -1,0 +1,366 @@
+// Package mcpserver is Downbeat as an MCP server: tools that let an AI
+// agent read and manage checks and report runs, its own long runs
+// included. It speaks MCP over stdin and stdout.
+package mcpserver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/downbeat-hq/cli/internal/api"
+	"github.com/downbeat-hq/cli/internal/run"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// Options configure the server.
+type Options struct {
+	Client  *api.Client
+	Pinger  *api.Pinger
+	Version string
+	// ReadOnly leaves out every tool that changes something, pings
+	// included.
+	ReadOnly bool
+}
+
+const instructions = `Downbeat watches scheduled jobs (cron, Kubernetes CronJobs, CI, long agent runs). ` +
+	`Each check expects pings on a cron schedule or at an interval and alerts when one is late, missing or reports failure. ` +
+	`Tools take a check by its name or id. To report a long task of your own, call report_run with event "start" ` +
+	`before it, keep the run_id it returns, and call report_run with "success" or "fail" and that run_id after it. ` +
+	`Ping URLs are secrets: do not show them to others or write them into public places.`
+
+// New builds the server with its tools.
+func New(o Options) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "downbeat", Title: "Downbeat", Version: o.Version},
+		&mcp.ServerOptions{Instructions: instructions})
+	h := &handlers{o: o}
+	t, f := true, false
+	read := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &f}
+
+	mcp.AddTool(s, &mcp.Tool{Name: "whoami", Title: "Who am I",
+		Description: "The Downbeat account and role of the API key this server uses.",
+		Annotations: read}, h.whoami)
+	mcp.AddTool(s, &mcp.Tool{Name: "list_checks", Title: "List checks",
+		Description: "All checks of the account with status (new, up, running, down, paused), schedule and last ping. Optionally filter by status or by text in the name.",
+		Annotations: read}, h.listChecks)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_check", Title: "Get a check",
+		Description: "One check in full, by name or id, including its ping URL, alert settings and next deadline.",
+		Annotations: read}, h.getCheck)
+	mcp.AddTool(s, &mcp.Tool{Name: "list_pings", Title: "List a check's pings",
+		Description: "Recent pings of a check, newest first: kind, exit code, run time and run id.",
+		Annotations: read}, h.listPings)
+	mcp.AddTool(s, &mcp.Tool{Name: "list_events", Title: "List a check's events",
+		Description: "Recent times a check went down (missed, failed, runtime) or came back up, newest first.",
+		Annotations: read}, h.listEvents)
+	if o.ReadOnly {
+		return s
+	}
+
+	mcp.AddTool(s, &mcp.Tool{Name: "create_check", Title: "Create a check",
+		Description: "Make a check. Give cron (with time_zone) or interval_seconds. A new check waits for its first ping before it can go down.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, OpenWorldHint: &f}}, h.createCheck)
+	mcp.AddTool(s, &mcp.Tool{Name: "update_check", Title: "Change a check",
+		Description: "Change only the fields given. Giving cron makes it a cron check, interval_seconds an interval check. alert_emails and channel_ids replace the lists.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, h.updateCheck)
+	mcp.AddTool(s, &mcp.Tool{Name: "pause_check", Title: "Pause a check",
+		Description: "Stop expecting pings and alerting for a check, e.g. during maintenance. Pings are still stored.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, h.pause(true))
+	mcp.AddTool(s, &mcp.Tool{Name: "resume_check", Title: "Resume a check",
+		Description: "Expect pings again for a paused check.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, h.pause(false))
+	mcp.AddTool(s, &mcp.Tool{Name: "delete_check", Title: "Delete a check",
+		Description: "Delete a check with all its pings and events; its ping URL stops working. Cannot be undone. confirm_name must equal the check's name exactly. Ask the user before calling this.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &t, IdempotentHint: true, OpenWorldHint: &f}}, h.deleteCheck)
+	mcp.AddTool(s, &mcp.Tool{Name: "report_run", Title: "Report a run",
+		Description: "Send a ping to a check: start before a job (returns a run_id), then success, fail or exit_code after it with the same run_id so its run time is measured, or log to store a message. " +
+			"A fail or non-zero exit code takes the check down and alerts its channels at once.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, OpenWorldHint: &f}}, h.reportRun)
+	return s
+}
+
+type handlers struct{ o Options }
+
+// ---- inputs and outputs ----
+
+// CheckRef names one check.
+type CheckRef struct {
+	Check string `json:"check" jsonschema:"the check's name (exact) or id"`
+}
+
+type listChecksIn struct {
+	Status string `json:"status,omitempty" jsonschema:"only checks with this status: new, up, running, down or paused"`
+	Search string `json:"search,omitempty" jsonschema:"only checks whose name contains this text (case ignored)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"most checks to return, 1 to 500 (default 100); down checks come first"`
+}
+
+// CheckSummary is a check without its secrets, for lists.
+type CheckSummary struct {
+	ID           string     `json:"id"`
+	Name         string     `json:"name"`
+	Status       string     `json:"status"`
+	Cron         string     `json:"cron,omitempty"`
+	TimeZone     string     `json:"time_zone,omitempty"`
+	Interval     int64      `json:"interval_seconds,omitempty"`
+	LastPingAt   *time.Time `json:"last_ping_at,omitempty"`
+	NextDeadline *time.Time `json:"next_deadline,omitempty"`
+}
+
+type listChecksOut struct {
+	Checks  []CheckSummary `json:"checks"`
+	Matched int            `json:"matched" jsonschema:"how many checks matched; more than returned when the limit cut the list"`
+	Counts  map[string]int `json:"counts" jsonschema:"how many checks of the whole account have each status"`
+}
+
+type checkOut struct {
+	Check *api.Check `json:"check"`
+}
+
+type historyIn struct {
+	Check string `json:"check" jsonschema:"the check's name (exact) or id"`
+	Limit int    `json:"limit,omitempty" jsonschema:"how many, newest first, 1 to 100 (default 20)"`
+}
+
+type pingsOut struct {
+	Pings []api.Ping `json:"pings"`
+}
+
+type eventsOut struct {
+	Events []api.Event `json:"events"`
+}
+
+type createIn struct {
+	Name              string   `json:"name" jsonschema:"what the job is, 1 to 200 characters"`
+	Cron              string   `json:"cron,omitempty" jsonschema:"cron expression (five fields or a macro such as @daily); give this or interval_seconds"`
+	IntervalSeconds   int64    `json:"interval_seconds,omitempty" jsonschema:"expected seconds between pings; give this or cron"`
+	TimeZone          string   `json:"time_zone,omitempty" jsonschema:"IANA time zone for cron, default UTC"`
+	GraceSeconds      *int64   `json:"grace_seconds,omitempty" jsonschema:"how many seconds a ping may be late before the check goes down, default 300"`
+	MaxRuntimeSeconds int64    `json:"max_runtime_seconds,omitempty" jsonschema:"longest a run may take after its start ping; 0 for no limit"`
+	AlertEmails       []string `json:"alert_emails,omitempty" jsonschema:"addresses that get alerts"`
+	ChannelIDs        []int64  `json:"channel_ids,omitempty" jsonschema:"ids of Slack, Telegram and webhook channels to alert"`
+}
+
+type updateIn struct {
+	Check             string    `json:"check" jsonschema:"the check's name (exact) or id"`
+	Name              *string   `json:"name,omitempty" jsonschema:"new name"`
+	Cron              *string   `json:"cron,omitempty" jsonschema:"new cron expression; makes it a cron check"`
+	IntervalSeconds   *int64    `json:"interval_seconds,omitempty" jsonschema:"new interval in seconds; makes it an interval check"`
+	TimeZone          *string   `json:"time_zone,omitempty" jsonschema:"new IANA time zone"`
+	GraceSeconds      *int64    `json:"grace_seconds,omitempty" jsonschema:"new grace period in seconds"`
+	MaxRuntimeSeconds *int64    `json:"max_runtime_seconds,omitempty" jsonschema:"new maximum run time in seconds; 0 removes the limit"`
+	AlertEmails       *[]string `json:"alert_emails,omitempty" jsonschema:"replaces the addresses that get alerts; empty for none"`
+	ChannelIDs        *[]int64  `json:"channel_ids,omitempty" jsonschema:"replaces the alert channels, by id; empty for none"`
+}
+
+type deleteIn struct {
+	Check       string `json:"check" jsonschema:"the check's name (exact) or id"`
+	ConfirmName string `json:"confirm_name" jsonschema:"the check's name, exactly, to confirm"`
+}
+
+type deleteOut struct {
+	Deleted string `json:"deleted" jsonschema:"the id of the deleted check"`
+	Name    string `json:"name"`
+}
+
+type reportIn struct {
+	Check    string `json:"check" jsonschema:"the check's name (exact) or id"`
+	Event    string `json:"event" jsonschema:"start, success, fail, exit_code or log"`
+	ExitCode *int   `json:"exit_code,omitempty" jsonschema:"for event exit_code: 0 is success, anything else failure"`
+	RunID    string `json:"run_id,omitempty" jsonschema:"ties a start to its finish; start makes one when left out"`
+	Message  string `json:"message,omitempty" jsonschema:"text stored with the ping, e.g. a summary or the error (the last 10 KB are kept)"`
+}
+
+type reportOut struct {
+	Check string `json:"check" jsonschema:"the check's name"`
+	Sent  string `json:"sent" jsonschema:"the ping kind sent"`
+	RunID string `json:"run_id,omitempty" jsonschema:"pass this with the finishing report_run"`
+}
+
+type whoamiOut struct {
+	Me *api.Me `json:"me"`
+}
+
+// ---- handlers ----
+
+func (h *handlers) whoami(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, whoamiOut, error) {
+	me, err := h.o.Client.Me(ctx)
+	if err != nil {
+		return nil, whoamiOut{}, err
+	}
+	return nil, whoamiOut{Me: me}, nil
+}
+
+func (h *handlers) listChecks(ctx context.Context, _ *mcp.CallToolRequest, in listChecksIn) (*mcp.CallToolResult, listChecksOut, error) {
+	checks, err := h.o.Client.ListChecks(ctx)
+	if err != nil {
+		return nil, listChecksOut{}, err
+	}
+	out := listChecksOut{Checks: []CheckSummary{}, Counts: map[string]int{}}
+	search := strings.ToLower(in.Search)
+	for _, c := range checks {
+		out.Counts[c.Status]++
+		if in.Status != "" && c.Status != in.Status {
+			continue
+		}
+		if search != "" && !strings.Contains(strings.ToLower(c.Name), search) {
+			continue
+		}
+		out.Checks = append(out.Checks, CheckSummary{
+			ID: c.ID, Name: c.Name, Status: c.Status, Cron: c.Cron, TimeZone: c.TimeZone,
+			Interval: c.IntervalSeconds, LastPingAt: c.LastPingAt, NextDeadline: c.NextDeadline,
+		})
+	}
+	out.Matched = len(out.Checks)
+	// Down checks first: they are what an agent is usually asked about.
+	sort.SliceStable(out.Checks, func(i, j int) bool {
+		return out.Checks[i].Status == "down" && out.Checks[j].Status != "down"
+	})
+	n := in.Limit
+	if n <= 0 {
+		n = 100
+	}
+	if n < len(out.Checks) {
+		out.Checks = out.Checks[:n]
+	}
+	return nil, out, nil
+}
+
+func (h *handlers) getCheck(ctx context.Context, _ *mcp.CallToolRequest, in CheckRef) (*mcp.CallToolResult, checkOut, error) {
+	c, err := h.o.Client.FindCheck(ctx, in.Check)
+	if err != nil {
+		return nil, checkOut{}, err
+	}
+	return nil, checkOut{Check: c}, nil
+}
+
+func (h *handlers) listPings(ctx context.Context, _ *mcp.CallToolRequest, in historyIn) (*mcp.CallToolResult, pingsOut, error) {
+	c, err := h.o.Client.FindCheck(ctx, in.Check)
+	if err != nil {
+		return nil, pingsOut{}, err
+	}
+	pings, err := h.o.Client.ListPings(ctx, c.ID, limit(in.Limit))
+	if pings == nil {
+		pings = []api.Ping{}
+	}
+	return nil, pingsOut{Pings: pings}, err
+}
+
+func (h *handlers) listEvents(ctx context.Context, _ *mcp.CallToolRequest, in historyIn) (*mcp.CallToolResult, eventsOut, error) {
+	c, err := h.o.Client.FindCheck(ctx, in.Check)
+	if err != nil {
+		return nil, eventsOut{}, err
+	}
+	events, err := h.o.Client.ListEvents(ctx, c.ID, limit(in.Limit))
+	if events == nil {
+		events = []api.Event{}
+	}
+	return nil, eventsOut{Events: events}, err
+}
+
+func limit(n int) int {
+	if n <= 0 {
+		return 20
+	}
+	return n
+}
+
+func (h *handlers) createCheck(ctx context.Context, _ *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, checkOut, error) {
+	if (in.Cron == "") == (in.IntervalSeconds == 0) {
+		return nil, checkOut{}, errors.New("give cron or interval_seconds, one of them")
+	}
+	c, err := h.o.Client.CreateCheck(ctx, api.NewCheck{
+		Name: in.Name, Cron: in.Cron, IntervalSeconds: in.IntervalSeconds, TimeZone: in.TimeZone,
+		GraceSeconds: in.GraceSeconds, MaxRuntimeSeconds: in.MaxRuntimeSeconds,
+		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs,
+	})
+	if err != nil {
+		return nil, checkOut{}, err
+	}
+	return nil, checkOut{Check: c}, nil
+}
+
+func (h *handlers) updateCheck(ctx context.Context, _ *mcp.CallToolRequest, in updateIn) (*mcp.CallToolResult, checkOut, error) {
+	p := api.CheckPatch{
+		Name: in.Name, Cron: in.Cron, IntervalSeconds: in.IntervalSeconds, TimeZone: in.TimeZone,
+		GraceSeconds: in.GraceSeconds, MaxRuntimeSeconds: in.MaxRuntimeSeconds,
+		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs,
+	}
+	if p == (api.CheckPatch{}) {
+		return nil, checkOut{}, errors.New("nothing to change: give at least one field besides check")
+	}
+	found, err := h.o.Client.FindCheck(ctx, in.Check)
+	if err != nil {
+		return nil, checkOut{}, err
+	}
+	c, err := h.o.Client.UpdateCheck(ctx, found.ID, p)
+	if err != nil {
+		return nil, checkOut{}, err
+	}
+	return nil, checkOut{Check: c}, nil
+}
+
+func (h *handlers) pause(pause bool) mcp.ToolHandlerFor[CheckRef, checkOut] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in CheckRef) (*mcp.CallToolResult, checkOut, error) {
+		found, err := h.o.Client.FindCheck(ctx, in.Check)
+		if err != nil {
+			return nil, checkOut{}, err
+		}
+		c, err := h.o.Client.PauseCheck(ctx, found.ID, pause)
+		if err != nil {
+			return nil, checkOut{}, err
+		}
+		return nil, checkOut{Check: c}, nil
+	}
+}
+
+func (h *handlers) deleteCheck(ctx context.Context, _ *mcp.CallToolRequest, in deleteIn) (*mcp.CallToolResult, deleteOut, error) {
+	found, err := h.o.Client.FindCheck(ctx, in.Check)
+	if err != nil {
+		return nil, deleteOut{}, err
+	}
+	if in.ConfirmName != found.Name {
+		return nil, deleteOut{}, fmt.Errorf("not deleted: confirm_name must be %q exactly", found.Name)
+	}
+	if err := h.o.Client.DeleteCheck(ctx, found.ID); err != nil {
+		return nil, deleteOut{}, err
+	}
+	return nil, deleteOut{Deleted: found.ID, Name: found.Name}, nil
+}
+
+func (h *handlers) reportRun(ctx context.Context, _ *mcp.CallToolRequest, in reportIn) (*mcp.CallToolResult, reportOut, error) {
+	var kind api.Kind
+	switch in.Event {
+	case "start", "success", "fail", "log":
+		kind = api.Kind(in.Event)
+	case "exit_code":
+		if in.ExitCode == nil {
+			return nil, reportOut{}, errors.New("event exit_code needs exit_code")
+		}
+		if *in.ExitCode < 0 || *in.ExitCode > 255 {
+			return nil, reportOut{}, errors.New("exit_code must be 0 to 255")
+		}
+		kind = api.ExitCode(*in.ExitCode)
+	default:
+		return nil, reportOut{}, fmt.Errorf("unknown event %q: use start, success, fail, exit_code or log", in.Event)
+	}
+	rid := in.RunID
+	if rid == "" && kind == "start" {
+		rid = run.NewRunID()
+	}
+	found, err := h.o.Client.FindCheck(ctx, in.Check)
+	if err != nil {
+		return nil, reportOut{}, err
+	}
+	var body []byte
+	if in.Message != "" {
+		body = []byte(in.Message)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := h.o.Pinger.Ping(pctx, found.PingURL, kind, rid, body); err != nil {
+		return nil, reportOut{}, err
+	}
+	return nil, reportOut{Check: found.Name, Sent: string(kind), RunID: rid}, nil
+}
