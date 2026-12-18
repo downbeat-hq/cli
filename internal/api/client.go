@@ -127,12 +127,15 @@ type Check struct {
 	TimeZone          string      `json:"time_zone"`
 	GraceSeconds      int64       `json:"grace_seconds"`
 	MaxRuntimeSeconds int64       `json:"max_runtime_seconds,omitempty"`
+	HeartbeatSeconds  int64       `json:"heartbeat_seconds,omitempty"`
 	AlertEmails       []string    `json:"alert_emails"`
 	ChannelIDs        []int64     `json:"channel_ids"`
 	LastPingAt        *time.Time  `json:"last_ping_at"`
 	NextDeadline      *time.Time  `json:"next_deadline"`
 	CreatedAt         time.Time   `json:"created_at"`
 	Kubernetes        *Kubernetes `json:"kubernetes,omitempty"`
+	// Assertions are rules on the values a job reports.
+	Assertions []Assertion `json:"assertions,omitempty"`
 }
 
 // Kubernetes names the CronJob a check made by the agent watches.
@@ -145,26 +148,30 @@ type Kubernetes struct {
 
 // NewCheck is the body of Create a check.
 type NewCheck struct {
-	Name              string   `json:"name"`
-	Cron              string   `json:"cron,omitempty"`
-	IntervalSeconds   int64    `json:"interval_seconds,omitempty"`
-	TimeZone          string   `json:"time_zone,omitempty"`
-	GraceSeconds      *int64   `json:"grace_seconds,omitempty"`
-	MaxRuntimeSeconds int64    `json:"max_runtime_seconds,omitempty"`
-	AlertEmails       []string `json:"alert_emails,omitempty"`
-	ChannelIDs        []int64  `json:"channel_ids,omitempty"`
+	Name              string      `json:"name"`
+	Cron              string      `json:"cron,omitempty"`
+	IntervalSeconds   int64       `json:"interval_seconds,omitempty"`
+	TimeZone          string      `json:"time_zone,omitempty"`
+	GraceSeconds      *int64      `json:"grace_seconds,omitempty"`
+	MaxRuntimeSeconds int64       `json:"max_runtime_seconds,omitempty"`
+	HeartbeatSeconds  int64       `json:"heartbeat_seconds,omitempty"`
+	Assertions        []Assertion `json:"assertions,omitempty"`
+	AlertEmails       []string    `json:"alert_emails,omitempty"`
+	ChannelIDs        []int64     `json:"channel_ids,omitempty"`
 }
 
 // CheckPatch is the body of Change a check: nil fields stay as they are.
 type CheckPatch struct {
-	Name              *string   `json:"name,omitempty"`
-	Cron              *string   `json:"cron,omitempty"`
-	IntervalSeconds   *int64    `json:"interval_seconds,omitempty"`
-	TimeZone          *string   `json:"time_zone,omitempty"`
-	GraceSeconds      *int64    `json:"grace_seconds,omitempty"`
-	MaxRuntimeSeconds *int64    `json:"max_runtime_seconds,omitempty"`
-	AlertEmails       *[]string `json:"alert_emails,omitempty"`
-	ChannelIDs        *[]int64  `json:"channel_ids,omitempty"`
+	Name              *string      `json:"name,omitempty"`
+	Cron              *string      `json:"cron,omitempty"`
+	IntervalSeconds   *int64       `json:"interval_seconds,omitempty"`
+	TimeZone          *string      `json:"time_zone,omitempty"`
+	GraceSeconds      *int64       `json:"grace_seconds,omitempty"`
+	MaxRuntimeSeconds *int64       `json:"max_runtime_seconds,omitempty"`
+	HeartbeatSeconds  *int64       `json:"heartbeat_seconds,omitempty"`
+	Assertions        *[]Assertion `json:"assertions,omitempty"`
+	AlertEmails       *[]string    `json:"alert_emails,omitempty"`
+	ChannelIDs        *[]int64     `json:"channel_ids,omitempty"`
 }
 
 // Ping is one stored ping.
@@ -177,6 +184,8 @@ type Ping struct {
 	SourceIP   *string   `json:"source_ip,omitempty"`
 	RunID      *string   `json:"run_id,omitempty"`
 	HasBody    bool      `json:"has_body"`
+	// Metrics are the values the job reported, by name.
+	Metrics map[string]float64 `json:"metrics,omitempty"`
 }
 
 // PingDetail is one ping with the body the job sent.
@@ -188,8 +197,10 @@ type PingDetail struct {
 
 // Event is a change between up and down.
 type Event struct {
-	Kind   string    `json:"kind"`
-	Reason string    `json:"reason,omitempty"`
+	Kind   string `json:"kind"`
+	Reason string `json:"reason,omitempty"`
+	// Detail says, for an assertion event, which rule broke and the value.
+	Detail string    `json:"detail,omitempty"`
 	At     time.Time `json:"at"`
 }
 

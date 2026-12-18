@@ -301,3 +301,179 @@ func TestChecksOutput(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+func TestRunHeartbeatAndMetrics(t *testing.T) {
+	needSh(t)
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("long job")
+	r := runCLI(t, f, nil, "", "run", "--check", c.Name, "--heartbeat", "1s",
+		"--metric", "rows:1200", "--metric", "lag_s:-0.5", "--", "sh", "-c", "sleep 2.4")
+	if r.code != 0 {
+		t.Fatalf("exit %d: %s", r.code, r.stderr)
+	}
+	p := f.Pings()
+	if len(p) < 4 || p[0].Kind != "start" || p[len(p)-1].Kind != "0" {
+		t.Fatalf("pings = %+v", p)
+	}
+	logs := 0
+	for _, x := range p[1 : len(p)-1] {
+		if x.Kind != "log" || x.RunID != p[0].RunID || !strings.Contains(x.Body, "still running") {
+			t.Fatalf("heartbeat ping = %+v", x)
+		}
+		logs++
+	}
+	if logs < 2 {
+		t.Fatalf("%d heartbeats in 2.4 s at 1 s", logs)
+	}
+	if m := p[len(p)-1].Metrics; len(m) != 2 || m[0] != "rows:1200" || m[1] != "lag_s:-0.5" {
+		t.Fatalf("finish metrics %v", m)
+	}
+	if len(p[0].Metrics) != 0 {
+		t.Fatal("metrics sent with start")
+	}
+
+	// A bad metric is a usage error and nothing runs.
+	n := len(f.Pings())
+	r = runCLI(t, f, nil, "", "run", "--check", c.Name, "--metric", "Rows:1", "--", "sh", "-c", "echo ran")
+	if r.code != 2 || r.stdout != "" || len(f.Pings()) != n {
+		t.Fatalf("%+v", r)
+	}
+
+	// ping KIND --metric.
+	r = runCLI(t, f, nil, "", "ping", "success", "--check", c.Name, "--metric", "size_mb:3.5")
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if p = f.Pings(); p[len(p)-1].Metrics[0] != "size_mb:3.5" {
+		t.Fatalf("ping metrics %+v", p[len(p)-1])
+	}
+	if r = runCLI(t, f, nil, "", "ping", "success", "--check", c.Name, "--metric", "x"); r.code != 2 {
+		t.Fatalf("bad metric accepted: %+v", r)
+	}
+}
+
+func TestChecksHeartbeat(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	r := runCLI(t, f, nil, "", "checks", "create", "--name", "agent run", "--every", "1h", "--heartbeat", "5m", "--json")
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	var c api.Check
+	if err := json.Unmarshal([]byte(r.stdout), &c); err != nil || c.HeartbeatSeconds != 300 {
+		t.Fatalf("created %+v (%v)", c, err)
+	}
+	r = runCLI(t, f, nil, "", "checks", "get", c.ID)
+	if !strings.Contains(r.stdout, "Heartbeat") || !strings.Contains(r.stdout, "5m") {
+		t.Fatalf("get:\n%s", r.stdout)
+	}
+	if r = runCLI(t, f, nil, "", "checks", "update", c.ID, "--heartbeat", "0"); r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if f.Check(c.ID).HeartbeatSeconds != 0 {
+		t.Fatal("heartbeat not turned off")
+	}
+	r = runCLI(t, f, nil, "", "checks", "get", c.ID)
+	if strings.Contains(r.stdout, "Heartbeat") {
+		t.Fatalf("get shows an off heartbeat:\n%s", r.stdout)
+	}
+}
+
+func TestRunHeartbeatFromCheck(t *testing.T) {
+	needSh(t)
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("agent")
+	// The fake takes any heartbeat; Downbeat's floor is 30 s.
+	if r := runCLI(t, f, nil, "", "checks", "update", c.ID, "--heartbeat", "2s"); r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	count := func() int {
+		n := 0
+		for _, p := range f.Pings() {
+			if p.Kind == "log" {
+				n++
+			}
+		}
+		return n
+	}
+	// No --heartbeat: half the check's, so every second.
+	if r := runCLI(t, f, nil, "", "run", "--check", c.ID, "--", "sh", "-c", "sleep 2.4"); r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if n := count(); n < 2 {
+		t.Fatalf("%d heartbeats", n)
+	}
+	// --heartbeat 0 turns them off.
+	before := count()
+	if r := runCLI(t, f, nil, "", "run", "--check", c.ID, "--heartbeat", "0", "--", "sh", "-c", "sleep 1.2"); r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if count() != before {
+		t.Fatal("heartbeat sent with --heartbeat 0")
+	}
+}
+
+func TestRunMetricsFromJob(t *testing.T) {
+	needSh(t)
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("import")
+	r := runCLI(t, f, nil, "", "run", "--check", c.Name, "--metric", "rows:1", "--metric", "batch:7", "--",
+		"sh", "-c", `echo rows:5 >> "$DOWNBEAT_METRICS"; echo "skipped = 2" >> "$DOWNBEAT_METRICS"; echo "Bad:1" >> "$DOWNBEAT_METRICS"`)
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	p := f.Pings()
+	if m := p[len(p)-1].Metrics; strings.Join(m, " ") != "rows:5 batch:7 skipped:2" {
+		t.Fatalf("metrics %v", m)
+	}
+	if !strings.Contains(r.stderr, `skipping metric "Bad:1"`) {
+		t.Fatalf("no warning for the bad line: %q", r.stderr)
+	}
+
+	// Downbeat refuses the metrics: the run is still reported, without them.
+	f.RefuseMetrics = true
+	r = runCLI(t, f, nil, "", "run", "--check", c.Name, "--metric", "rows:1", "--", "sh", "-c", "exit 3")
+	p = f.Pings()
+	if r.code != 3 || p[len(p)-1].Kind != "3" || len(p[len(p)-1].Metrics) != 0 || !strings.Contains(r.stderr, "without them") {
+		t.Fatalf("%+v %+v", r, p[len(p)-1])
+	}
+
+	// Not reporting: writing to $DOWNBEAT_METRICS still works.
+	r = runCLI(t, f, nil, "", "run", "--check", "no such check", "--", "sh", "-c", `echo rows:1 > "$DOWNBEAT_METRICS"`)
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestChecksAssertions(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	r := runCLI(t, f, nil, "", "checks", "create", "--name", "import", "--cron", "@daily",
+		"--assert", "rows > 0", "--assert", "duration < 30m, errors == 0", "--json")
+	if r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	var c api.Check
+	if err := json.Unmarshal([]byte(r.stdout), &c); err != nil || len(c.Assertions) != 3 || c.Assertions[1].Value != 1800 {
+		t.Fatalf("created %+v (%v)", c.Assertions, err)
+	}
+	r = runCLI(t, f, nil, "", "checks", "get", "import")
+	if !strings.Contains(r.stdout, "rows > 0, duration < 30m, errors == 0") {
+		t.Fatalf("get:\n%s", r.stdout)
+	}
+	if r = runCLI(t, f, nil, "", "checks", "update", "import", "--assert", "rows >= 10"); r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if a := f.Check(c.ID).Assertions; len(a) != 1 || a[0].Op != ">=" {
+		t.Fatalf("updated %+v", a)
+	}
+	if r = runCLI(t, f, nil, "", "checks", "update", "import", "--assert", ""); r.code != 0 || len(f.Check(c.ID).Assertions) != 0 {
+		t.Fatalf("not cleared: %+v %+v", r, f.Check(c.ID).Assertions)
+	}
+	if r = runCLI(t, f, nil, "", "checks", "update", "import", "--assert", "rows ~ 1"); r.code != 2 {
+		t.Fatalf("bad rule accepted: %+v", r)
+	}
+}

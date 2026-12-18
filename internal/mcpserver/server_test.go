@@ -187,3 +187,49 @@ func TestReadOnly(t *testing.T) {
 		t.Fatalf("tools %v", got)
 	}
 }
+
+func TestHeartbeatAndMetrics(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	cs := connect(t, f, false)
+
+	var created struct{ Check api.Check }
+	call(t, cs, "create_check", map[string]any{"name": "agent: migrate", "interval_seconds": 86400, "heartbeat_seconds": 600}, false, &created)
+	if created.Check.HeartbeatSeconds != 600 {
+		t.Fatalf("created %+v", created.Check)
+	}
+	var rep struct {
+		RunID     string `json:"run_id"`
+		Heartbeat int64  `json:"heartbeat_seconds"`
+	}
+	call(t, cs, "report_run", map[string]any{"check": "agent: migrate", "event": "start"}, false, &rep)
+	if rep.Heartbeat != 600 || rep.RunID == "" {
+		t.Fatalf("start %+v", rep)
+	}
+	call(t, cs, "report_run", map[string]any{"check": "agent: migrate", "event": "log", "run_id": rep.RunID, "message": "half done"}, false, nil)
+	call(t, cs, "report_run", map[string]any{"check": "agent: migrate", "event": "success", "run_id": rep.RunID,
+		"metrics": map[string]any{"tables": 42, "lag_s": 0.25}}, false, nil)
+	p := f.Pings()
+	if len(p) != 3 || p[1].Kind != "log" || p[1].RunID != rep.RunID {
+		t.Fatalf("pings %+v", p)
+	}
+	if m := p[2].Metrics; len(m) != 2 || m[0] != "lag_s:0.25" || m[1] != "tables:42" {
+		t.Fatalf("metrics %v", m)
+	}
+	var pings struct{ Pings []api.Ping }
+	call(t, cs, "list_pings", map[string]any{"check": "agent: migrate"}, false, &pings)
+	if pings.Pings[0].Metrics["tables"] != 42 {
+		t.Fatalf("list_pings %+v", pings.Pings[0])
+	}
+	call(t, cs, "report_run", map[string]any{"check": "agent: migrate", "event": "success", "metrics": map[string]any{"Bad Name": 1}}, true, nil)
+
+	call(t, cs, "update_check", map[string]any{"check": "agent: migrate", "heartbeat_seconds": 0,
+		"assertions": []map[string]any{{"metric": "tables", "op": ">", "value": 0}}}, false, &created)
+	if c := f.Check(created.Check.ID); c.HeartbeatSeconds != 0 || len(c.Assertions) != 1 || c.Assertions[0].Metric != "tables" {
+		t.Fatalf("updated %+v", c)
+	}
+	call(t, cs, "update_check", map[string]any{"check": "agent: migrate", "assertions": []any{}}, false, &created)
+	if len(f.Check(created.Check.ID).Assertions) != 0 {
+		t.Fatal("assertions not cleared")
+	}
+}

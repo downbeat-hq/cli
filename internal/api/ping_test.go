@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -101,5 +102,43 @@ func TestFindCheck(t *testing.T) {
 	}
 	if _, err := api.New(f.URL, "", "test").ListChecks(ctx); err != api.ErrNoKey {
 		t.Fatalf("no key: %v", err)
+	}
+}
+
+func TestValidMetric(t *testing.T) {
+	for m, want := range map[string]bool{
+		"rows:1200": true, "lag_s:-0.5": true, "a1:1e3": true,
+		"Rows:1": false, "1rows:1": false, "rows": false, "rows:": false, "rows:abc": false,
+		"duration:5": false, "rows:NaN": false, "rows:Inf": false, ":1": false,
+		strings.Repeat("a", 40) + ":1": true, strings.Repeat("a", 41) + ":1": false,
+	} {
+		if api.ValidMetric(m) != want {
+			t.Errorf("ValidMetric(%q) = %v", m, !want)
+		}
+	}
+}
+
+func TestParseAssertions(t *testing.T) {
+	as, err := api.ParseAssertions("rows > 0, duration < 30m\nlag_s<=1.5, Errors == 0, duration >= 90")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, a := range as {
+		got = append(got, a.String())
+	}
+	if want := "rows > 0|duration < 30m|lag_s <= 1.5|errors == 0|duration >= 90s"; strings.Join(got, "|") != want {
+		t.Fatalf("got %q", strings.Join(got, "|"))
+	}
+	if as[1].Value != 1800 {
+		t.Fatalf("duration value %v", as[1].Value)
+	}
+	for _, bad := range []string{"rows", "rows > x", "1rows > 1", "rows ~ 1", "rows >"} {
+		if _, err := api.ParseAssertions(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if as, err := api.ParseAssertions(""); err != nil || len(as) != 0 {
+		t.Fatalf("empty: %v %v", as, err)
 	}
 }
