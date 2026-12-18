@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ const instructions = `Downbeat watches scheduled jobs (cron, Kubernetes CronJobs
 	`Each check expects pings on a cron schedule or at an interval and alerts when one is late, missing or reports failure. ` +
 	`Tools take a check by its name or id. To report a long task of your own, call report_run with event "start" ` +
 	`before it, keep the run_id it returns, and call report_run with "success" or "fail" and that run_id after it. ` +
+	`If start returns heartbeat_seconds, call report_run with "log" and the same run_id more often than that while you work. ` +
 	`Ping URLs are secrets: do not show them to others or write them into public places.`
 
 // New builds the server with its tools.
@@ -144,26 +146,30 @@ type eventsOut struct {
 }
 
 type createIn struct {
-	Name              string   `json:"name" jsonschema:"what the job is, 1 to 200 characters"`
-	Cron              string   `json:"cron,omitempty" jsonschema:"cron expression (five fields or a macro such as @daily); give this or interval_seconds"`
-	IntervalSeconds   int64    `json:"interval_seconds,omitempty" jsonschema:"expected seconds between pings; give this or cron"`
-	TimeZone          string   `json:"time_zone,omitempty" jsonschema:"IANA time zone for cron, default UTC"`
-	GraceSeconds      *int64   `json:"grace_seconds,omitempty" jsonschema:"how many seconds a ping may be late before the check goes down, default 300"`
-	MaxRuntimeSeconds int64    `json:"max_runtime_seconds,omitempty" jsonschema:"longest a run may take after its start ping; 0 for no limit"`
-	AlertEmails       []string `json:"alert_emails,omitempty" jsonschema:"addresses that get alerts"`
-	ChannelIDs        []int64  `json:"channel_ids,omitempty" jsonschema:"ids of Slack, Telegram and webhook channels to alert"`
+	Name              string          `json:"name" jsonschema:"what the job is, 1 to 200 characters"`
+	Cron              string          `json:"cron,omitempty" jsonschema:"cron expression (five fields or a macro such as @daily); give this or interval_seconds"`
+	IntervalSeconds   int64           `json:"interval_seconds,omitempty" jsonschema:"expected seconds between pings; give this or cron"`
+	TimeZone          string          `json:"time_zone,omitempty" jsonschema:"IANA time zone for cron, default UTC"`
+	GraceSeconds      *int64          `json:"grace_seconds,omitempty" jsonschema:"how many seconds a ping may be late before the check goes down, default 300"`
+	MaxRuntimeSeconds int64           `json:"max_runtime_seconds,omitempty" jsonschema:"longest a run may take after its start ping; 0 for no limit"`
+	HeartbeatSeconds  int64           `json:"heartbeat_seconds,omitempty" jsonschema:"during a run, longest time without any ping (log pings count) before the check goes down as stalled; 30 to 86400, 0 for off"`
+	Assertions        []api.Assertion `json:"assertions,omitempty" jsonschema:"rules on values the job reports with its success (report_run metrics), at most 10; a success that breaks one counts as a failure"`
+	AlertEmails       []string        `json:"alert_emails,omitempty" jsonschema:"addresses that get alerts"`
+	ChannelIDs        []int64         `json:"channel_ids,omitempty" jsonschema:"ids of Slack, Telegram and webhook channels to alert"`
 }
 
 type updateIn struct {
-	Check             string    `json:"check" jsonschema:"the check's name (exact) or id"`
-	Name              *string   `json:"name,omitempty" jsonschema:"new name"`
-	Cron              *string   `json:"cron,omitempty" jsonschema:"new cron expression; makes it a cron check"`
-	IntervalSeconds   *int64    `json:"interval_seconds,omitempty" jsonschema:"new interval in seconds; makes it an interval check"`
-	TimeZone          *string   `json:"time_zone,omitempty" jsonschema:"new IANA time zone"`
-	GraceSeconds      *int64    `json:"grace_seconds,omitempty" jsonschema:"new grace period in seconds"`
-	MaxRuntimeSeconds *int64    `json:"max_runtime_seconds,omitempty" jsonschema:"new maximum run time in seconds; 0 removes the limit"`
-	AlertEmails       *[]string `json:"alert_emails,omitempty" jsonschema:"replaces the addresses that get alerts; empty for none"`
-	ChannelIDs        *[]int64  `json:"channel_ids,omitempty" jsonschema:"replaces the alert channels, by id; empty for none"`
+	Check             string           `json:"check" jsonschema:"the check's name (exact) or id"`
+	Name              *string          `json:"name,omitempty" jsonschema:"new name"`
+	Cron              *string          `json:"cron,omitempty" jsonschema:"new cron expression; makes it a cron check"`
+	IntervalSeconds   *int64           `json:"interval_seconds,omitempty" jsonschema:"new interval in seconds; makes it an interval check"`
+	TimeZone          *string          `json:"time_zone,omitempty" jsonschema:"new IANA time zone"`
+	GraceSeconds      *int64           `json:"grace_seconds,omitempty" jsonschema:"new grace period in seconds"`
+	MaxRuntimeSeconds *int64           `json:"max_runtime_seconds,omitempty" jsonschema:"new maximum run time in seconds; 0 removes the limit"`
+	HeartbeatSeconds  *int64           `json:"heartbeat_seconds,omitempty" jsonschema:"new heartbeat in seconds (30 to 86400); 0 turns it off"`
+	Assertions        *[]api.Assertion `json:"assertions,omitempty" jsonschema:"replaces the rules on reported values; empty for none"`
+	AlertEmails       *[]string        `json:"alert_emails,omitempty" jsonschema:"replaces the addresses that get alerts; empty for none"`
+	ChannelIDs        *[]int64         `json:"channel_ids,omitempty" jsonschema:"replaces the alert channels, by id; empty for none"`
 }
 
 type deleteIn struct {
@@ -177,17 +183,20 @@ type deleteOut struct {
 }
 
 type reportIn struct {
-	Check    string `json:"check" jsonschema:"the check's name (exact) or id"`
-	Event    string `json:"event" jsonschema:"start, success, fail, exit_code or log"`
-	ExitCode *int   `json:"exit_code,omitempty" jsonschema:"for event exit_code: 0 is success, anything else failure"`
-	RunID    string `json:"run_id,omitempty" jsonschema:"ties a start to its finish; start makes one when left out"`
-	Message  string `json:"message,omitempty" jsonschema:"text stored with the ping, e.g. a summary or the error (the last 10 KB are kept)"`
+	Check    string             `json:"check" jsonschema:"the check's name (exact) or id"`
+	Event    string             `json:"event" jsonschema:"start, success, fail, exit_code or log"`
+	ExitCode *int               `json:"exit_code,omitempty" jsonschema:"for event exit_code: 0 is success, anything else failure"`
+	RunID    string             `json:"run_id,omitempty" jsonschema:"ties a start to its finish; start makes one when left out"`
+	Message  string             `json:"message,omitempty" jsonschema:"text stored with the ping, e.g. a summary or the error (the last 10 KB are kept)"`
+	Metrics  map[string]float64 `json:"metrics,omitempty" jsonschema:"numbers the run reports, by name (lower-case letters, digits, _), e.g. {\"rows\": 1200}; the check's assertions are tested against them on success"`
 }
 
 type reportOut struct {
 	Check string `json:"check" jsonschema:"the check's name"`
 	Sent  string `json:"sent" jsonschema:"the ping kind sent"`
 	RunID string `json:"run_id,omitempty" jsonschema:"pass this with the finishing report_run"`
+	// HeartbeatSeconds tells the agent how often to report during a run.
+	HeartbeatSeconds int64 `json:"heartbeat_seconds,omitempty" jsonschema:"during a run the check goes down as stalled if no ping comes for this long: send event log (same run_id) more often than this"`
 }
 
 type whoamiOut struct {
@@ -302,6 +311,7 @@ func (h *handlers) createCheck(ctx context.Context, _ *mcp.CallToolRequest, in c
 	c, err := h.o.Client.CreateCheck(ctx, api.NewCheck{
 		Name: in.Name, Cron: in.Cron, IntervalSeconds: in.IntervalSeconds, TimeZone: in.TimeZone,
 		GraceSeconds: in.GraceSeconds, MaxRuntimeSeconds: in.MaxRuntimeSeconds,
+		HeartbeatSeconds: in.HeartbeatSeconds, Assertions: in.Assertions,
 		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs,
 	})
 	if err != nil {
@@ -314,6 +324,7 @@ func (h *handlers) updateCheck(ctx context.Context, _ *mcp.CallToolRequest, in u
 	p := api.CheckPatch{
 		Name: in.Name, Cron: in.Cron, IntervalSeconds: in.IntervalSeconds, TimeZone: in.TimeZone,
 		GraceSeconds: in.GraceSeconds, MaxRuntimeSeconds: in.MaxRuntimeSeconds,
+		HeartbeatSeconds: in.HeartbeatSeconds, Assertions: in.Assertions,
 		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs,
 	}
 	if p == (api.CheckPatch{}) {
@@ -386,10 +397,23 @@ func (h *handlers) reportRun(ctx context.Context, _ *mcp.CallToolRequest, in rep
 	if in.Message != "" {
 		body = []byte(in.Message)
 	}
+	names := make([]string, 0, len(in.Metrics))
+	for n := range in.Metrics {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var metrics []string
+	for _, n := range names {
+		m := n + ":" + strconv.FormatFloat(in.Metrics[n], 'g', -1, 64)
+		if !api.ValidMetric(m) {
+			return nil, reportOut{}, fmt.Errorf("bad metric name %q: use lower-case letters, digits and _, starting with a letter", n)
+		}
+		metrics = append(metrics, m)
+	}
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := h.o.Pinger.Ping(pctx, found.PingURL, kind, rid, body); err != nil {
+	if err := h.o.Pinger.PingMetrics(pctx, found.PingURL, kind, rid, body, metrics); err != nil {
 		return nil, reportOut{}, err
 	}
-	return nil, reportOut{Check: found.Name, Sent: string(kind), RunID: rid}, nil
+	return nil, reportOut{Check: found.Name, Sent: string(kind), RunID: rid, HeartbeatSeconds: found.HeartbeatSeconds}, nil
 }

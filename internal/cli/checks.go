@@ -5,6 +5,8 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -167,6 +169,16 @@ func printCheck(env Env, c *api.Check) {
 	if c.MaxRuntimeSeconds > 0 {
 		row("Max run time", FormatSeconds(c.MaxRuntimeSeconds))
 	}
+	if c.HeartbeatSeconds > 0 {
+		row("Heartbeat", FormatSeconds(c.HeartbeatSeconds))
+	}
+	if len(c.Assertions) > 0 {
+		rules := make([]string, len(c.Assertions))
+		for i, a := range c.Assertions {
+			rules[i] = a.String()
+		}
+		row("Assertions", strings.Join(rules, ", "))
+	}
 	row("Ping URL", c.PingURL)
 	if len(c.AlertEmails) > 0 {
 		row("Alert emails", strings.Join(c.AlertEmails, ", "))
@@ -190,7 +202,10 @@ const saveUsage = `Usage: downbeat checks create --name NAME (--cron EXPR | --ev
        downbeat checks update CHECK [flags]
 
 Durations look like 90s, 10m, 2h or 1d. On update only the flags given
-change; --email and --channel replace the whole list ("" for none).
+change; --email, --channel and --assert replace the whole list ("" for
+none). An assertion is a rule on a value the job reports with its success
+(downbeat run --metric, or ping --metric): a success that breaks one counts
+as a failure. duration is the run time, measured by Downbeat.
 `
 
 func checksSave(ctx context.Context, args []string, env Env, create bool) error {
@@ -203,6 +218,7 @@ func checksSave(ctx context.Context, args []string, env Env, create bool) error 
 	var (
 		emails   stringList
 		channels int64List
+		asserts  stringList
 	)
 	nameF := fs.String("name", "", "what the job is")
 	cron := fs.String("cron", "", "cron expression, e.g. '0 3 * * *' or @daily")
@@ -210,6 +226,8 @@ func checksSave(ctx context.Context, args []string, env Env, create bool) error 
 	tz := fs.String("tz", "", "IANA time zone of the cron expression (default UTC)")
 	grace := fs.String("grace", "", "how late a ping may be before the check goes down (default 5m)")
 	maxRun := fs.String("max-runtime", "", "longest a run may take after its start ping; 0 for no limit")
+	heartbeat := fs.String("heartbeat", "", "during a run, longest time without a ping before the check goes down (stalled), 30s-1d; 0 for off")
+	fs.Var(&asserts, "assert", "rule on a value the job reports, e.g. 'rows > 0' or 'duration < 30m'; repeat or comma-separate")
 	fs.Var(&emails, "email", "address that gets alerts; repeat or comma-separate")
 	fs.Var(&channels, "channel", "alert channel id; repeat or comma-separate")
 	pos, err := parse(fs, args)
@@ -221,17 +239,21 @@ func checksSave(ctx context.Context, args []string, env Env, create bool) error 
 	if *cron != "" && *every != "" {
 		return usagef("give --cron or --every, not both")
 	}
-	var everyS, graceS, maxS int64
+	var everyS, graceS, maxS, beatS int64
 	for _, d := range []struct {
 		flag string
 		in   *string
 		out  *int64
-	}{{"every", every, &everyS}, {"grace", grace, &graceS}, {"max-runtime", maxRun, &maxS}} {
+	}{{"every", every, &everyS}, {"grace", grace, &graceS}, {"max-runtime", maxRun, &maxS}, {"heartbeat", heartbeat, &beatS}} {
 		if set[d.flag] {
 			if *d.out, err = ParseSeconds(*d.in); err != nil {
 				return usagef("--%s: %v", d.flag, err)
 			}
 		}
+	}
+	rules, err := api.ParseAssertions(strings.Join(asserts, ","))
+	if err != nil {
+		return usagef("--assert %v", err)
 	}
 	c := client(env, *baseURL)
 	var out *api.Check
@@ -245,7 +267,7 @@ func checksSave(ctx context.Context, args []string, env Env, create bool) error 
 		}
 		n := api.NewCheck{
 			Name: *nameF, Cron: *cron, IntervalSeconds: everyS, TimeZone: *tz,
-			MaxRuntimeSeconds: maxS, AlertEmails: emails, ChannelIDs: channels,
+			MaxRuntimeSeconds: maxS, HeartbeatSeconds: beatS, Assertions: rules, AlertEmails: emails, ChannelIDs: channels,
 		}
 		if set["grace"] {
 			n.GraceSeconds = &graceS
@@ -276,6 +298,12 @@ func checksSave(ctx context.Context, args []string, env Env, create bool) error 
 		}
 		if set["max-runtime"] {
 			p.MaxRuntimeSeconds = &maxS
+		}
+		if set["heartbeat"] {
+			p.HeartbeatSeconds = &beatS
+		}
+		if set["assert"] {
+			p.Assertions = &rules
 		}
 		if set["email"] {
 			e := []string(emails)
@@ -394,7 +422,7 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 		if *asJSON {
 			return printJSON(env.Stdout, map[string]any{"pings": pings})
 		}
-		fmt.Fprintln(tw, "ID\tTIME\tKIND\tEXIT\tRUN TIME\tRUN ID\tOUTPUT")
+		fmt.Fprintln(tw, "ID\tTIME\tKIND\tEXIT\tRUN TIME\tRUN ID\tOUTPUT\tMETRICS")
 		for _, p := range pings {
 			exit, dur, rid := "-", "-", "-"
 			if p.ExitCode != nil {
@@ -410,7 +438,19 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 			if p.HasBody {
 				out = "yes"
 			}
-			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.ReceivedAt.Local().Format(time.DateTime), p.Kind, exit, dur, rid, out)
+			metrics := "-"
+			if len(p.Metrics) > 0 {
+				names := make([]string, 0, len(p.Metrics))
+				for n := range p.Metrics {
+					names = append(names, n)
+				}
+				sort.Strings(names)
+				for i, n := range names {
+					names[i] = n + "=" + strconv.FormatFloat(p.Metrics[n], 'g', -1, 64)
+				}
+				metrics = strings.Join(names, " ")
+			}
+			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.ReceivedAt.Local().Format(time.DateTime), p.Kind, exit, dur, rid, out, metrics)
 		}
 		return tw.Flush()
 	}
@@ -423,7 +463,11 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 	}
 	fmt.Fprintln(tw, "TIME\tKIND\tREASON")
 	for _, e := range events {
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", e.At.Local().Format(time.DateTime), e.Kind, e.Reason)
+		reason := e.Reason
+		if e.Detail != "" {
+			reason += ": " + e.Detail
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", e.At.Local().Format(time.DateTime), e.Kind, reason)
 	}
 	return tw.Flush()
 }

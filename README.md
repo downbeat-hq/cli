@@ -64,8 +64,25 @@ In a crontab, a ping URL needs no API key:
 | `--ping-url URL` | the check's ping URL instead |
 | `--timeout 2h` | stop the command after this long and report failure |
 | `--rid ID` | run id for both pings (default random) |
+| `--heartbeat 5m` | send a log ping this often while the command runs (`0`: none) |
+| `--metric rows:1200` | a number to report with the finish ping; repeat for more |
 | `--no-start` | no start ping, so no run time |
 | `--no-output` | send none of the output to Downbeat |
+
+A check with a heartbeat goes down as "stalled" when a run sends no ping
+for that long. With `--check`, `run` sends a log ping every half of the
+check's heartbeat by itself; with `--ping-url`, give `--heartbeat`.
+
+Metrics are checked against the check's assertions (for example rows > 0)
+when the run succeeds. The job can write its own, one `name:number` a
+line, to the file named by `$DOWNBEAT_METRICS`:
+
+```sh
+downbeat run --check import -- sh -c './import.sh && echo "rows:$(wc -l < done.csv)" >> "$DOWNBEAT_METRICS"'
+```
+
+A job can also report them with `downbeat ping 0
+--metric rows:1200`.
 
 SIGTERM and SIGHUP are passed on to the command. A command that cannot be
 started is reported as exit code 127 (126 when not executable), like a
@@ -85,6 +102,7 @@ dmesg | tail | downbeat ping log --check "nightly backup" -m -
 downbeat checks list
 downbeat checks create --name "nightly backup" --cron "0 3 * * *" --tz Europe/Berlin --grace 10m --max-runtime 1h --email ops@example.com
 downbeat checks create --name "queue worker" --every 5m
+downbeat checks create --name "agent: migrate" --every 1d --heartbeat 10m
 downbeat checks get "nightly backup"          # includes the ping URL
 downbeat checks update "nightly backup" --grace 30m
 downbeat checks pause "nightly backup"
@@ -133,7 +151,7 @@ Tools:
 | `create_check`, `update_check` | make or change a check |
 | `pause_check`, `resume_check` | stop or start watching a check |
 | `delete_check` | delete a check; the agent must repeat its exact name |
-| `report_run` | ping a check: `start` returns a run id; `success`, `fail` or `exit_code` with that id finishes the run; `log` stores a message |
+| `report_run` | ping a check: `start` returns a run id; `success`, `fail` or `exit_code` with that id finishes the run, with optional `metrics`; `log` stores a message and counts as a heartbeat |
 
 An agent can report its own long task: create an interval check once,
 call `report_run` with `start` before the work and with `success` or `fail`

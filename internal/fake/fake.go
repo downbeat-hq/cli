@@ -27,6 +27,7 @@ type Ping struct {
 	RunID   string
 	Body    string
 	Method  string
+	Metrics []string // name:number, as sent
 }
 
 // Server is the fake.
@@ -40,6 +41,8 @@ type Server struct {
 	seq    int
 	// FailPings makes the next n pings answer 503.
 	FailPings int
+	// RefuseMetrics makes pings with metrics answer 400.
+	RefuseMetrics bool
 }
 
 // New starts a fake Downbeat.
@@ -97,7 +100,7 @@ func (s *Server) add(n api.NewCheck) *api.Check {
 	}
 	c := &api.Check{ID: id, Name: n.Name, Status: "new", PingURL: s.URL + "/ping/" + key,
 		Cron: n.Cron, IntervalSeconds: n.IntervalSeconds, TimeZone: tz, GraceSeconds: grace,
-		MaxRuntimeSeconds: n.MaxRuntimeSeconds, AlertEmails: n.AlertEmails, ChannelIDs: n.ChannelIDs,
+		MaxRuntimeSeconds: n.MaxRuntimeSeconds, HeartbeatSeconds: n.HeartbeatSeconds, Assertions: n.Assertions, AlertEmails: n.AlertEmails, ChannelIDs: n.ChannelIDs,
 		CreatedAt: time.Unix(1700000000, 0).UTC()}
 	if c.AlertEmails == nil {
 		c.AlertEmails = []string{}
@@ -209,6 +212,12 @@ func (s *Server) patch(w http.ResponseWriter, r *http.Request, c *api.Check) {
 	if p.MaxRuntimeSeconds != nil {
 		c.MaxRuntimeSeconds = *p.MaxRuntimeSeconds
 	}
+	if p.HeartbeatSeconds != nil {
+		c.HeartbeatSeconds = *p.HeartbeatSeconds
+	}
+	if p.Assertions != nil {
+		c.Assertions = *p.Assertions
+	}
 	if p.AlertEmails != nil {
 		c.AlertEmails = *p.AlertEmails
 	}
@@ -244,6 +253,14 @@ func toAPI(p Ping) api.Ping {
 		rid := p.RunID
 		ap.RunID = &rid
 	}
+	for _, m := range p.Metrics {
+		name, num, _ := strings.Cut(m, ":")
+		v, _ := strconv.ParseFloat(num, 64)
+		if ap.Metrics == nil {
+			ap.Metrics = map[string]float64{}
+		}
+		ap.Metrics[name] = v
+	}
 	return ap
 }
 
@@ -275,8 +292,15 @@ func (s *Server) ping(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = "success"
 	}
+	metrics := r.URL.Query()["metric"]
+	for _, m := range metrics {
+		if !api.ValidMetric(m) || s.RefuseMetrics {
+			http.Error(w, "bad metric", http.StatusBadRequest)
+			return
+		}
+	}
 	body, _ := io.ReadAll(r.Body)
-	s.pings = append(s.pings, Ping{ID: int64(len(s.pings) + 1), CheckID: id, Kind: kind, RunID: r.URL.Query().Get("rid"), Body: string(body), Method: r.Method})
+	s.pings = append(s.pings, Ping{ID: int64(len(s.pings) + 1), CheckID: id, Kind: kind, RunID: r.URL.Query().Get("rid"), Body: string(body), Method: r.Method, Metrics: metrics})
 	if c, ok := s.checks[id]; ok {
 		switch {
 		case kind == "start":

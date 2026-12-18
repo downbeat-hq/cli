@@ -467,6 +467,106 @@ func TestMissed(t *testing.T) {
 	t.Fatal("check did not go down after a missed ping")
 }
 
+func TestAssertions(t *testing.T) {
+	c := createJSON(t, "--name", name("assertions"), "--every", "1h", "--assert", "rows > 0", "--assert", "duration < 1h")
+	if len(c.Assertions) != 2 || c.Assertions[1].Value != 3600 {
+		t.Fatalf("created %s", js(c.Assertions))
+	}
+	if r := ok(t, cli(t, nil, "", "checks", "get", c.ID)); !strings.Contains(r.stdout, "rows > 0, duration < 1h") {
+		t.Fatalf("get:\n%s", r.stdout)
+	}
+	// Holds: up, and the ping keeps the metric.
+	ok(t, cli(t, nil, "", "run", "--check", c.ID, "--metric", "rows:5", "--", "true"))
+	wantStatus(t, c.ID, "up")
+	if p := pings(t, c.ID); p[0].Metrics["rows"] != 5 {
+		t.Fatalf("pings %s", js(p[:2]))
+	}
+	// Broken: the success counts as a failure.
+	ok(t, cli(t, nil, "", "run", "--check", c.ID, "--metric", "rows:0", "--", "true"))
+	wantStatus(t, c.ID, "down")
+	if e := events(t, c.ID); e[0].Reason != "assertion" || !strings.Contains(e[0].Detail, "rows > 0") {
+		t.Fatalf("events %s", js(e))
+	}
+	// The job reports its own value through $DOWNBEAT_METRICS: recovered.
+	ok(t, cli(t, nil, "", "run", "--check", c.ID, "--", "sh", "-c", `echo rows:12 >> "$DOWNBEAT_METRICS"`))
+	wantStatus(t, c.ID, "up")
+	if e := events(t, c.ID); e[0].Reason != "recovered" {
+		t.Fatalf("events %s", js(e))
+	}
+	if p := pings(t, c.ID); p[0].Metrics["rows"] != 12 {
+		t.Fatalf("pings %s", js(p[:2]))
+	}
+	// Not reported at all: broken too.
+	ok(t, cli(t, nil, "", "ping", "success", "--check", c.ID))
+	wantStatus(t, c.ID, "down")
+	if e := events(t, c.ID); e[0].Reason != "assertion" || !strings.Contains(e[0].Detail, "not reported") {
+		t.Fatalf("events %s", js(e))
+	}
+	// Pings by hand: a metric but no start ping, so no run time for
+	// "duration < 1h": still broken.
+	ok(t, cli(t, nil, "", "ping", "0", "--check", c.ID, "--metric", "rows:1"))
+	wantStatus(t, c.ID, "down")
+	// With a start ping and the same run id, it holds.
+	ok(t, cli(t, nil, "", "ping", "start", "--check", c.ID, "--rid", "a1"))
+	ok(t, cli(t, nil, "", "ping", "0", "--check", c.ID, "--rid", "a1", "--metric", "rows:1"))
+	wantStatus(t, c.ID, "up")
+	if r := ok(t, cli(t, nil, "", "checks", "pings", c.ID, "--limit", "1")); !strings.Contains(r.stdout, "rows=1") {
+		t.Fatalf("pings:\n%s", r.stdout)
+	}
+	// Downbeat refuses bad rules.
+	if r := cli(t, nil, "", "checks", "update", c.ID, "--assert", "duration > 0, rows > 1, a > 1, b > 1, c > 1, d > 1, e > 1, f > 1, g > 1, h > 1, i > 1"); r.code == 0 {
+		t.Fatal("11 assertions accepted")
+	}
+	// Cleared.
+	ok(t, cli(t, nil, "", "checks", "update", c.ID, "--assert", ""))
+	if a := get(t, c.ID).Assertions; len(a) != 0 {
+		t.Fatalf("not cleared: %s", js(a))
+	}
+}
+
+func TestHeartbeat(t *testing.T) {
+	if r := cli(t, nil, "", "checks", "create", "--name", name("heartbeat bad"), "--every", "1h", "--heartbeat", "10s"); r.code == 0 {
+		t.Fatal("heartbeat 10s accepted")
+	}
+	c := createJSON(t, "--name", name("heartbeat"), "--every", "1h", "--heartbeat", "30s")
+	if c.HeartbeatSeconds != 30 {
+		t.Fatalf("created %s", js(c))
+	}
+	if r := ok(t, cli(t, nil, "", "checks", "get", c.ID)); !strings.Contains(r.stdout, "Heartbeat") {
+		t.Fatalf("get:\n%s", r.stdout)
+	}
+	if testing.Short() {
+		t.Skip("the rest waits for heartbeats")
+	}
+	// 40 s with heartbeats every 15 s: never stalled.
+	ok(t, cli(t, nil, "", "run", "--check", c.ID, "--", "sleep", "40"))
+	wantStatus(t, c.ID, "up")
+	logs := 0
+	for _, p := range pings(t, c.ID) {
+		if p.Kind == "log" {
+			logs++
+		}
+	}
+	if logs < 2 {
+		t.Fatalf("%d heartbeat pings", logs)
+	}
+	for _, e := range events(t, c.ID) {
+		if e.Reason == "stalled" {
+			t.Fatalf("stalled while sending heartbeats: %s", js(e))
+		}
+	}
+	// A quiet run goes down as stalled.
+	ok(t, cli(t, nil, "", "run", "--check", c.ID, "--heartbeat", "0", "--", "sleep", "45"))
+	e := events(t, c.ID)
+	if len(e) < 2 || e[1].Reason != "stalled" || e[0].Reason != "recovered" {
+		t.Fatalf("events %s", js(e))
+	}
+	ok(t, cli(t, nil, "", "checks", "update", c.ID, "--heartbeat", "0"))
+	if get(t, c.ID).HeartbeatSeconds != 0 {
+		t.Fatal("heartbeat not turned off")
+	}
+}
+
 func TestDelete(t *testing.T) {
 	c := createJSON(t, "--name", name("delete"), "--every", "1h")
 	if r := cli(t, nil, "", "checks", "delete", c.Name); r.code != 2 || get(t, c.ID) == nil {
@@ -586,6 +686,36 @@ func TestMCP(t *testing.T) {
 	wantStatus(t, id, "down")
 	call(cs, "report_run", map[string]any{"check": n, "event": "exit_code", "exit_code": 300}, true, nil)
 	call(cs, "report_run", map[string]any{"check": n, "event": "finished"}, true, nil)
+
+	// Heartbeat and assertions through MCP.
+	call(cs, "update_check", map[string]any{"check": id, "heartbeat_seconds": 120,
+		"assertions": []map[string]any{{"metric": "files", "op": ">=", "value": 3}}}, false, nil)
+	if got := get(t, id); got.HeartbeatSeconds != 120 || len(got.Assertions) != 1 || got.Assertions[0].Op != ">=" {
+		t.Fatalf("mcp update %s", js(got))
+	}
+	var hb struct {
+		RunID     string `json:"run_id"`
+		Heartbeat int64  `json:"heartbeat_seconds"`
+	}
+	call(cs, "report_run", map[string]any{"check": n, "event": "start"}, false, &hb)
+	if hb.Heartbeat != 120 {
+		t.Fatalf("start %+v", hb)
+	}
+	// The check is down from the fail above: a run that holds recovers it,
+	// one that breaks the rule takes it down again.
+	call(cs, "report_run", map[string]any{"check": n, "event": "success", "run_id": hb.RunID, "metrics": map[string]any{"files": 3}}, false, nil)
+	wantStatus(t, id, "up")
+	call(cs, "report_run", map[string]any{"check": n, "event": "start", "run_id": "m2"}, false, nil)
+	call(cs, "report_run", map[string]any{"check": n, "event": "success", "run_id": "m2", "metrics": map[string]any{"files": 2}}, false, nil)
+	wantStatus(t, id, "down")
+	if e := events(t, id); e[0].Reason != "assertion" || !strings.Contains(e[0].Detail, "files >= 3, got 2") {
+		t.Fatalf("events %s", js(e))
+	}
+	call(cs, "report_run", map[string]any{"check": n, "event": "success", "metrics": map[string]any{"Files!": 3}}, true, nil)
+	call(cs, "update_check", map[string]any{"check": id, "heartbeat_seconds": 5}, true, nil)
+	call(cs, "update_check", map[string]any{"check": id, "assertions": []any{}}, false, nil)
+	call(cs, "report_run", map[string]any{"check": n, "event": "fail", "message": "agent gave up"}, false, nil)
+	wantStatus(t, id, "down")
 
 	var list struct {
 		Checks  []map[string]any

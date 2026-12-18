@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -74,14 +75,55 @@ func PingURL(base string, k Kind, rid string) (string, error) {
 }
 
 // Ping sends one ping and returns once Downbeat has stored it. body may be
-// nil; only its first MaxPingBody bytes are sent.
+// nil; only its last MaxPingBody bytes are sent.
 func (p *Pinger) Ping(ctx context.Context, pingURL string, k Kind, rid string, body []byte) error {
+	return p.PingMetrics(ctx, pingURL, k, rid, body, nil)
+}
+
+// MaxMetrics is how many metrics one ping may carry.
+const MaxMetrics = 20
+
+// ValidMetric reports whether m has the form Downbeat accepts, name:number,
+// with a name of a lower-case letter then up to 39 lower-case letters,
+// digits or _. "duration" is Downbeat's own (the measured run time).
+func ValidMetric(m string) bool {
+	name, num, ok := strings.Cut(m, ":")
+	if !ok || name == "" || len(name) > 40 || name[0] < 'a' || name[0] > 'z' || name == "duration" {
+		return false
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
+			return false
+		}
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+// PingMetrics is Ping with values the job reports (name:number), checked
+// against the check's assertions on success.
+func (p *Pinger) PingMetrics(ctx context.Context, pingURL string, k Kind, rid string, body []byte, metrics []string) error {
 	if !ValidKind(k) {
 		return fmt.Errorf("unknown ping kind %q", k)
 	}
 	u, err := PingURL(pingURL, k, rid)
 	if err != nil {
 		return err
+	}
+	if len(metrics) > MaxMetrics {
+		return fmt.Errorf("%d metrics: at most %d go with one ping", len(metrics), MaxMetrics)
+	}
+	if len(metrics) > 0 {
+		pu, _ := url.Parse(u)
+		q := pu.Query()
+		for _, m := range metrics {
+			if !ValidMetric(m) {
+				return fmt.Errorf("bad metric %q: use name:number, e.g. rows:1200", m)
+			}
+			q.Add("metric", m)
+		}
+		pu.RawQuery = q.Encode()
+		u = pu.String()
 	}
 	if len(body) > MaxPingBody {
 		body = body[len(body)-MaxPingBody:]
@@ -143,6 +185,6 @@ func (p *Pinger) once(ctx context.Context, u string, body []byte) (retry bool, e
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 		return true, fmt.Errorf("ping: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	default:
-		return false, fmt.Errorf("ping: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return false, &Error{Status: resp.StatusCode, Message: "ping: " + strings.TrimSpace(string(msg))}
 	}
 }
