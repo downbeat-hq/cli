@@ -233,3 +233,68 @@ func TestHeartbeatAndMetrics(t *testing.T) {
 		t.Fatal("assertions not cleared")
 	}
 }
+
+func TestStateFields(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	cs := connect(t, f, false)
+
+	var got struct{ Check api.Check }
+	call(t, cs, "create_check", map[string]any{"name": "import", "interval_seconds": 3600,
+		"assertions": []map[string]any{{"metric": "rows", "op": ">", "value": 1000}}}, false, &got)
+	id := got.Check.ID
+	if got.Check.NextDeadline == nil || got.Check.LastPingAt != nil {
+		t.Fatalf("new check %+v", got.Check)
+	}
+	call(t, cs, "report_run", map[string]any{"check": id, "event": "success", "metrics": map[string]any{"rows": 412}}, false, nil)
+	call(t, cs, "report_run", map[string]any{"check": id, "event": "start"}, false, nil)
+
+	var list struct{ Checks []mcpserver.CheckSummary }
+	call(t, cs, "list_checks", map[string]any{"status": "down"}, false, &list)
+	if len(list.Checks) != 1 || list.Checks[0].RunStartedAt == nil {
+		t.Fatalf("down with a run in progress: %+v", list)
+	}
+	var pings struct{ Pings []api.Ping }
+	call(t, cs, "list_pings", map[string]any{"check": id}, false, &pings)
+	if p := pings.Pings; len(p) != 2 || p[1].Kind != "fail" || p[1].BrokenAssertion != "rows > 1000, got 412" {
+		t.Fatalf("pings %+v", p)
+	}
+
+	call(t, cs, "pause_check", map[string]any{"check": id}, false, nil)
+	var events struct{ Events []api.Event }
+	call(t, cs, "list_events", map[string]any{"check": id}, false, &events)
+	if e := events.Events; len(e) != 2 || !e[0].Muted || e[0].Detail != "the check was paused" || e[1].Reason != "assertion" {
+		t.Fatalf("events %+v", e)
+	}
+	f.Suspend(id)
+	if msg := call(t, cs, "resume_check", map[string]any{"check": id}, true, nil); !strings.Contains(msg, "its CronJob is suspended") {
+		t.Fatalf("resume: %q", msg)
+	}
+}
+
+// Downbeat can add statuses, kinds and reasons: the tools pass them on.
+func TestUnknownValues(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	cs := connect(t, f, true)
+	c := f.AddCheck("job")
+	f.SetStatus(c.ID, "sleeping")
+	f.AddPing(fake.Ping{CheckID: c.ID, Kind: "retry"})
+	f.AddEvent(c.ID, api.Event{Kind: "sideways", Reason: "moonphase"})
+
+	var list struct {
+		Checks []mcpserver.CheckSummary
+		Counts map[string]int
+	}
+	call(t, cs, "list_checks", map[string]any{"status": "sleeping"}, false, &list)
+	if len(list.Checks) != 1 || list.Counts["sleeping"] != 1 {
+		t.Fatalf("list %+v", list)
+	}
+	var pings struct{ Pings []api.Ping }
+	call(t, cs, "list_pings", map[string]any{"check": "job"}, false, &pings)
+	var events struct{ Events []api.Event }
+	call(t, cs, "list_events", map[string]any{"check": "job"}, false, &events)
+	if pings.Pings[0].Kind != "retry" || events.Events[0].Reason != "moonphase" {
+		t.Fatalf("%+v %+v", pings, events)
+	}
+}

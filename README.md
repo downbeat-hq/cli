@@ -63,7 +63,7 @@ In a crontab, a ping URL needs no API key:
 | `--check NAME` | the check, by name or id (needs `DOWNBEAT_API_KEY`) |
 | `--ping-url URL` | the check's ping URL instead |
 | `--timeout 2h` | stop the command after this long and report failure |
-| `--rid ID` | run id for both pings (default random) |
+| `--rid ID` | run id for both pings (default random); shown with them, but overlapping runs of a check are not kept apart |
 | `--heartbeat 5m` | send a log ping this often while the command runs (`0`: none) |
 | `--metric rows:1200` | a number to report with the finish ping; repeat for more |
 | `--no-start` | no start ping, so no run time |
@@ -114,7 +114,22 @@ downbeat checks delete "nightly backup" --yes
 ```
 
 Checks are named by exact name or by id. Add `--json` for output a script
-can read. Durations are written `90s`, `10m`, `2h` or `1d`.
+can read. Durations are written `90s`, `10m`, `2h` or `1d`. Accept values of
+`status`, `kind` and `reason` you do not know: Downbeat can add some.
+
+A new check is watched at once. If no run is reported by its next deadline
+(the first expected run plus the grace period), it goes down and alerts.
+
+A check that is down stays down until a run succeeds; `checks get` shows
+when a run in progress started. When a success broke an assertion,
+`checks pings` shows which one and the value, such as
+`rows > 1000, got 412`.
+
+Pausing a check that is down ends the outage: `checks events` shows it as
+muted, which means no alert was sent. After `checks resume`, a check whose
+last run succeeded is `up`; any other is `new` until its next success.
+Resuming fails while the check's Kubernetes CronJob is suspended or your
+plan has no room for the check.
 
 ## Use it from an AI agent (MCP)
 
@@ -155,7 +170,8 @@ Tools:
 
 An agent can report its own long task: create an interval check once,
 call `report_run` with `start` before the work and with `success` or `fail`
-after it, and Downbeat alerts you if the agent fails or never finishes.
+after it, and Downbeat alerts you if the agent fails or never finishes, or
+if no run comes within the interval and grace period.
 
 `downbeat mcp --read-only` offers only the tools that read. A viewer key
 does the same on the server side.

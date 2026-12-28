@@ -118,22 +118,30 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 
 // Check is a check as the API returns it.
 type Check struct {
-	ID                string      `json:"id"`
-	Name              string      `json:"name"`
-	Status            string      `json:"status"`
-	PingURL           string      `json:"ping_url"`
-	Cron              string      `json:"cron,omitempty"`
-	IntervalSeconds   int64       `json:"interval_seconds,omitempty"`
-	TimeZone          string      `json:"time_zone"`
-	GraceSeconds      int64       `json:"grace_seconds"`
-	MaxRuntimeSeconds int64       `json:"max_runtime_seconds,omitempty"`
-	HeartbeatSeconds  int64       `json:"heartbeat_seconds,omitempty"`
-	AlertEmails       []string    `json:"alert_emails"`
-	ChannelIDs        []int64     `json:"channel_ids"`
-	LastPingAt        *time.Time  `json:"last_ping_at"`
-	NextDeadline      *time.Time  `json:"next_deadline"`
-	CreatedAt         time.Time   `json:"created_at"`
-	Kubernetes        *Kubernetes `json:"kubernetes,omitempty"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Status is new, up, running, down or paused. Downbeat can add values,
+	// here and in a ping's kind and an event's reason: show them as they are.
+	Status            string   `json:"status"`
+	PingURL           string   `json:"ping_url"`
+	Cron              string   `json:"cron,omitempty"`
+	IntervalSeconds   int64    `json:"interval_seconds,omitempty"`
+	TimeZone          string   `json:"time_zone"`
+	GraceSeconds      int64    `json:"grace_seconds"`
+	MaxRuntimeSeconds int64    `json:"max_runtime_seconds,omitempty"`
+	HeartbeatSeconds  int64    `json:"heartbeat_seconds,omitempty"`
+	AlertEmails       []string `json:"alert_emails"`
+	ChannelIDs        []int64  `json:"channel_ids"`
+	// LastPingAt is nil until the job first reports a run.
+	LastPingAt *time.Time `json:"last_ping_at"`
+	// RunStartedAt is when the run in progress started, nil when none is. A
+	// check that is down stays down until a run succeeds.
+	RunStartedAt *time.Time `json:"run_started_at"`
+	// NextDeadline is when the check goes down without a ping. A new check
+	// has one too.
+	NextDeadline *time.Time  `json:"next_deadline"`
+	CreatedAt    time.Time   `json:"created_at"`
+	Kubernetes   *Kubernetes `json:"kubernetes,omitempty"`
 	// Assertions are rules on the values a job reports.
 	Assertions []Assertion `json:"assertions,omitempty"`
 }
@@ -183,9 +191,15 @@ type Ping struct {
 	DurationMS *int64    `json:"duration_ms,omitempty"`
 	SourceIP   *string   `json:"source_ip,omitempty"`
 	RunID      *string   `json:"run_id,omitempty"`
-	HasBody    bool      `json:"has_body"`
+	// Test marks a test ping someone sent from Downbeat. Its kind is log and
+	// it changes nothing about the check.
+	Test    bool `json:"test"`
+	HasBody bool `json:"has_body"`
 	// Metrics are the values the job reported, by name.
 	Metrics map[string]float64 `json:"metrics,omitempty"`
+	// BrokenAssertion is the rule that made a reported success a failure,
+	// with the value reported, e.g. "rows > 1000, got 412".
+	BrokenAssertion string `json:"broken_assertion,omitempty"`
 }
 
 // PingDetail is one ping with the body the job sent.
@@ -199,9 +213,11 @@ type PingDetail struct {
 type Event struct {
 	Kind   string `json:"kind"`
 	Reason string `json:"reason,omitempty"`
-	// Detail says, for an assertion event, which rule broke and the value.
+	// Detail says more about the reason, e.g. which assertion broke.
 	Detail string    `json:"detail,omitempty"`
 	At     time.Time `json:"at"`
+	// Muted means that no alert was sent for this event.
+	Muted bool `json:"muted"`
 }
 
 // Me says who the key is.
@@ -248,7 +264,8 @@ func (c *Client) UpdateCheck(ctx context.Context, id string, p CheckPatch) (*Che
 	return &ch, c.do(ctx, "PATCH", "/api/v1/checks/"+url.PathEscape(id), p, &ch)
 }
 
-// PauseCheck pauses (pause true) or resumes a check.
+// PauseCheck pauses (pause true) or resumes a check. Resuming is refused
+// with a 422 while the check's CronJob is suspended or the plan has no room.
 func (c *Client) PauseCheck(ctx context.Context, id string, pause bool) (*Check, error) {
 	action := "resume"
 	if pause {

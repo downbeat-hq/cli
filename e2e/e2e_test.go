@@ -191,14 +191,21 @@ func TestCreateSettings(t *testing.T) {
 	got := get(t, c.ID)
 	if got.Cron != "30 2 * * 1-5" || got.TimeZone != "Asia/Tbilisi" || got.GraceSeconds != 900 ||
 		got.MaxRuntimeSeconds != 7200 || !slices.Equal(got.AlertEmails, []string{"e2e-1@example.com", "e2e-2@example.com"}) ||
-		got.Status != "new" || got.NextDeadline != nil || got.IntervalSeconds != 0 {
+		got.Status != "new" || got.IntervalSeconds != 0 {
 		t.Fatalf("cron check %+v", got)
+	}
+	// Watched from the start, before any run.
+	if got.NextDeadline == nil || !got.NextDeadline.After(time.Now()) || got.LastPingAt != nil || got.RunStartedAt != nil {
+		t.Fatalf("new check %s", js(got))
 	}
 
 	c = createJSON(t, "--name", name("interval"), "--every", "1d12h")
 	got = get(t, c.ID)
 	if got.IntervalSeconds != 129600 || got.Cron != "" || got.GraceSeconds != 300 || got.TimeZone != "UTC" {
 		t.Fatalf("interval check %+v", got)
+	}
+	if d := got.NextDeadline; d == nil || d.Sub(got.CreatedAt).Round(time.Minute) != 36*time.Hour+5*time.Minute {
+		t.Fatalf("first deadline %s", js(got))
 	}
 
 	c = createJSON(t, "--name", name("macro"), "--cron", "@daily", "--grace", "0")
@@ -295,8 +302,46 @@ func TestPauseResume(t *testing.T) {
 	ok(t, cli(t, nil, "", "checks", "pause", c.Name)) // twice changes nothing
 	ok(t, cli(t, nil, "", "checks", "resume", c.Name))
 	got = get(t, c.ID)
-	if got.Status == "paused" || got.NextDeadline == nil || time.Until(*got.NextDeadline) < 55*time.Minute {
+	if got.Status != "up" || got.NextDeadline == nil || time.Until(*got.NextDeadline) < 55*time.Minute {
 		t.Fatalf("resumed: %+v", got)
+	}
+
+	// Paused while down: the outage ends with an event that alerts nobody,
+	// and the check waits for a success that makes no event.
+	ok(t, cli(t, nil, "", "ping", "fail", "--check", c.ID))
+	ok(t, cli(t, nil, "", "checks", "pause", c.Name))
+	if e := events(t, c.ID); len(e) != 2 || e[0].Kind != "up" || !e[0].Muted || e[0].Detail != "the check was paused" {
+		t.Fatalf("events %s", js(e))
+	}
+	if r := ok(t, cli(t, nil, "", "checks", "events", c.Name)); !strings.Contains(r.stdout, "the check was paused (muted)") {
+		t.Fatalf("events table:\n%s", r.stdout)
+	}
+	ok(t, cli(t, nil, "", "checks", "resume", c.Name))
+	wantStatus(t, c.ID, "new")
+	ok(t, cli(t, nil, "", "ping", "success", "--check", c.ID))
+	wantStatus(t, c.ID, "up")
+	if e := events(t, c.ID); len(e) != 2 {
+		t.Fatalf("events %s", js(e))
+	}
+}
+
+func TestDownWhileRunning(t *testing.T) {
+	c := createJSON(t, "--name", name("down running"), "--every", "1h")
+	ok(t, cli(t, nil, "", "ping", "log", "--check", c.ID, "-m", "not a run"))
+	if got := get(t, c.ID); got.LastPingAt != nil || got.Status != "new" {
+		t.Fatalf("after a log ping %s", js(got))
+	}
+	ok(t, cli(t, nil, "", "ping", "fail", "--check", c.ID))
+	ok(t, cli(t, nil, "", "ping", "start", "--check", c.ID))
+	if got := get(t, c.ID); got.Status != "down" || got.RunStartedAt == nil {
+		t.Fatalf("a run after a failure %s", js(got))
+	}
+	if r := ok(t, cli(t, nil, "", "checks", "get", c.ID)); !strings.Contains(r.stdout, "Run started") {
+		t.Fatalf("get:\n%s", r.stdout)
+	}
+	ok(t, cli(t, nil, "", "ping", "success", "--check", c.ID))
+	if got := get(t, c.ID); got.Status != "up" || got.RunStartedAt != nil {
+		t.Fatalf("after the run %s", js(got))
 	}
 }
 
@@ -453,18 +498,22 @@ func TestMissed(t *testing.T) {
 		t.Skip("waits over a minute")
 	}
 	c := createJSON(t, "--name", name("missed"), "--every", "1m", "--grace", "0")
+	never := createJSON(t, "--name", name("never ran"), "--every", "1m", "--grace", "0")
 	ok(t, cli(t, nil, "", "ping", "success", "--check", c.ID))
 	deadline := time.Now().Add(90 * time.Second)
-	for time.Now().Before(deadline) {
-		if get(t, c.ID).Status == "down" {
-			if e := events(t, c.ID); e[0].Reason != "missed" {
-				t.Fatalf("events %s", js(e))
-			}
-			return
+	for get(t, c.ID).Status != "down" || get(t, never.ID).Status != "down" {
+		if time.Now().After(deadline) {
+			t.Fatal("checks did not go down after a missed ping")
 		}
 		time.Sleep(3 * time.Second)
 	}
-	t.Fatal("check did not go down after a missed ping")
+	if e := events(t, c.ID); e[0].Reason != "missed" || e[0].Detail != "" {
+		t.Fatalf("events %s", js(e))
+	}
+	// A job that never reported at all goes down too, and the event says so.
+	if e := events(t, never.ID); len(e) != 1 || e[0].Reason != "missed" || e[0].Detail == "" {
+		t.Fatalf("events %s", js(e))
+	}
 }
 
 func TestAssertions(t *testing.T) {
@@ -486,6 +535,12 @@ func TestAssertions(t *testing.T) {
 	wantStatus(t, c.ID, "down")
 	if e := events(t, c.ID); e[0].Reason != "assertion" || !strings.Contains(e[0].Detail, "rows > 0") {
 		t.Fatalf("events %s", js(e))
+	}
+	if p := pings(t, c.ID); p[0].Kind != "fail" || p[0].BrokenAssertion != "rows > 0, got 0" || p[2].BrokenAssertion != "" {
+		t.Fatalf("pings %s", js(p[:3]))
+	}
+	if r := ok(t, cli(t, nil, "", "checks", "pings", c.ID)); !strings.Contains(r.stdout, "rows > 0, got 0") {
+		t.Fatalf("pings:\n%s", r.stdout)
 	}
 	// The job reports its own value through $DOWNBEAT_METRICS: recovered.
 	ok(t, cli(t, nil, "", "run", "--check", c.ID, "--", "sh", "-c", `echo rows:12 >> "$DOWNBEAT_METRICS"`))

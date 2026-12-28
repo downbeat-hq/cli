@@ -174,7 +174,7 @@ func cmdPing(ctx context.Context, args []string, env Env) error {
 	fs := newFlags("ping", pingUsage, env)
 	var t target
 	t.flags(fs.StringVar)
-	rid := fs.String("rid", "", "run id, to tie a start to its finish")
+	rid := fs.String("rid", "", "run id, to tie a start to its finish; overlapping runs of a check are not kept apart")
 	msg := fs.String("m", "", "message stored with the ping; - reads stdin")
 	var metrics stringList
 	fs.Var(&metrics, "metric", "value to report, name:number (e.g. rows:1200); repeat for more")
