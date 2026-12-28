@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,17 +29,24 @@ type Ping struct {
 	Body    string
 	Method  string
 	Metrics []string // name:number, as sent
+	Broken  string   // the assertion a success broke
 }
+
+// at is the time of everything that happens in the fake.
+var at = time.Unix(1700000000, 0).UTC()
 
 // Server is the fake.
 type Server struct {
 	*httptest.Server
-	mu     sync.Mutex
-	checks map[string]*api.Check
-	order  []string
-	keys   map[string]string // ping key -> check id
-	pings  []Ping
-	seq    int
+	mu        sync.Mutex
+	checks    map[string]*api.Check
+	order     []string
+	keys      map[string]string // ping key -> check id
+	pings     []Ping
+	events    map[string][]api.Event // by check id, oldest first
+	failed    map[string]bool        // checks whose last run failed
+	suspended map[string]bool        // checks whose CronJob is suspended
+	seq       int
 	// FailPings makes the next n pings answer 503.
 	FailPings int
 	// RefuseMetrics makes pings with metrics answer 400.
@@ -47,7 +55,8 @@ type Server struct {
 
 // New starts a fake Downbeat.
 func New() *Server {
-	s := &Server{checks: map[string]*api.Check{}, keys: map[string]string{}}
+	s := &Server{checks: map[string]*api.Check{}, keys: map[string]string{}, events: map[string][]api.Event{},
+		failed: map[string]bool{}, suspended: map[string]bool{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/me", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		write(w, 200, api.Me{Account: "Test", Role: "editor", Kind: "service_account", ServiceAccount: "ci", ServiceAccountID: "sa_1", KeyID: "key_1"})
@@ -57,11 +66,23 @@ func New() *Server {
 	mux.HandleFunc("GET /api/v1/checks/{id}", s.auth(s.withCheck(func(w http.ResponseWriter, r *http.Request, c *api.Check) { write(w, 200, c) })))
 	mux.HandleFunc("PATCH /api/v1/checks/{id}", s.auth(s.withCheck(s.patch)))
 	mux.HandleFunc("POST /api/v1/checks/{id}/pause", s.auth(s.withCheck(func(w http.ResponseWriter, r *http.Request, c *api.Check) {
-		c.Status = "paused"
+		if c.Status == "down" {
+			s.event(c, api.Event{Kind: "up", Reason: "recovered", Detail: "the check was paused", Muted: true})
+		}
+		c.Status, c.NextDeadline, c.RunStartedAt = "paused", nil, nil
 		write(w, 200, c)
 	})))
 	mux.HandleFunc("POST /api/v1/checks/{id}/resume", s.auth(s.withCheck(func(w http.ResponseWriter, r *http.Request, c *api.Check) {
-		c.Status = "up"
+		if s.suspended[c.ID] {
+			write(w, 422, map[string]string{"error": "this check is paused because its CronJob is suspended; it resumes when the CronJob does"})
+			return
+		}
+		if c.Status == "paused" {
+			c.Status, c.NextDeadline = "up", deadline(c)
+			if c.LastPingAt == nil || s.failed[c.ID] {
+				c.Status = "new"
+			}
+		}
 		write(w, 200, c)
 	})))
 	mux.HandleFunc("DELETE /api/v1/checks/{id}", s.auth(s.withCheck(func(w http.ResponseWriter, r *http.Request, c *api.Check) {
@@ -71,7 +92,11 @@ func New() *Server {
 	mux.HandleFunc("GET /api/v1/checks/{id}/pings", s.auth(s.withCheck(s.listPings)))
 	mux.HandleFunc("GET /api/v1/checks/{id}/pings/{ping}", s.auth(s.withCheck(s.getPing)))
 	mux.HandleFunc("GET /api/v1/checks/{id}/events", s.auth(s.withCheck(func(w http.ResponseWriter, r *http.Request, c *api.Check) {
-		write(w, 200, map[string]any{"events": []api.Event{{Kind: "down", Reason: "failed", At: time.Unix(1700000000, 0).UTC()}}})
+		out := []api.Event{}
+		for _, e := range slices.Backward(s.events[c.ID]) {
+			out = append(out, e)
+		}
+		write(w, 200, map[string]any{"events": out})
 	})))
 	mux.HandleFunc("/ping/{key}", s.ping)
 	mux.HandleFunc("/ping/{key}/{kind}", s.ping)
@@ -84,6 +109,53 @@ func (s *Server) AddCheck(name string) *api.Check {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.add(api.NewCheck{Name: name, Cron: "0 3 * * *"})
+}
+
+// Suspend pauses a check the way a suspended CronJob does: it cannot be
+// resumed.
+func (s *Server) Suspend(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.suspended[id] = true
+	s.checks[id].Status, s.checks[id].NextDeadline = "paused", nil
+}
+
+// SetStatus gives a check any status, also one the CLI does not know.
+func (s *Server) SetStatus(id, status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checks[id].Status = status
+}
+
+// AddEvent adds an event to a check's history.
+func (s *Server) AddEvent(id string, e api.Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.event(s.checks[id], e)
+}
+
+// AddPing stores a ping as it is, without applying it to its check.
+func (s *Server) AddPing(p Ping) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p.ID = int64(len(s.pings) + 1)
+	s.pings = append(s.pings, p)
+}
+
+func (s *Server) event(c *api.Check, e api.Event) {
+	e.At = at
+	s.events[c.ID] = append(s.events[c.ID], e)
+}
+
+// deadline is when c goes down without a ping, counted from now. The fake
+// runs every cron schedule once a day.
+func deadline(c *api.Check) *time.Time {
+	every := c.IntervalSeconds
+	if every == 0 {
+		every = 86400
+	}
+	t := at.Add(time.Duration(every+c.GraceSeconds) * time.Second)
+	return &t
 }
 
 func (s *Server) add(n api.NewCheck) *api.Check {
@@ -101,7 +173,8 @@ func (s *Server) add(n api.NewCheck) *api.Check {
 	c := &api.Check{ID: id, Name: n.Name, Status: "new", PingURL: s.URL + "/ping/" + key,
 		Cron: n.Cron, IntervalSeconds: n.IntervalSeconds, TimeZone: tz, GraceSeconds: grace,
 		MaxRuntimeSeconds: n.MaxRuntimeSeconds, HeartbeatSeconds: n.HeartbeatSeconds, Assertions: n.Assertions, AlertEmails: n.AlertEmails, ChannelIDs: n.ChannelIDs,
-		CreatedAt: time.Unix(1700000000, 0).UTC()}
+		CreatedAt: at}
+	c.NextDeadline = deadline(c)
 	if c.AlertEmails == nil {
 		c.AlertEmails = []string{}
 	}
@@ -241,7 +314,7 @@ func (s *Server) listPings(w http.ResponseWriter, r *http.Request, c *api.Check)
 }
 
 func toAPI(p Ping) api.Ping {
-	ap := api.Ping{ID: p.ID, Kind: p.Kind, ReceivedAt: time.Unix(1700000000, 0).UTC(), HasBody: p.Body != ""}
+	ap := api.Ping{ID: p.ID, Kind: p.Kind, ReceivedAt: at, HasBody: p.Body != "", BrokenAssertion: p.Broken}
 	if n, err := strconv.Atoi(p.Kind); err == nil {
 		ap.ExitCode = &n
 		ap.Kind = "success"
@@ -249,19 +322,70 @@ func toAPI(p Ping) api.Ping {
 			ap.Kind = "fail"
 		}
 	}
+	if p.Broken != "" {
+		ap.Kind = "fail"
+	}
 	if p.RunID != "" {
 		rid := p.RunID
 		ap.RunID = &rid
 	}
-	for _, m := range p.Metrics {
-		name, num, _ := strings.Cut(m, ":")
-		v, _ := strconv.ParseFloat(num, 64)
-		if ap.Metrics == nil {
-			ap.Metrics = map[string]float64{}
-		}
-		ap.Metrics[name] = v
+	if len(p.Metrics) > 0 {
+		ap.Metrics = values(p.Metrics)
 	}
 	return ap
+}
+
+func values(metrics []string) map[string]float64 {
+	out := map[string]float64{}
+	for _, m := range metrics {
+		name, num, _ := strings.Cut(m, ":")
+		out[name], _ = strconv.ParseFloat(num, 64)
+	}
+	return out
+}
+
+// broken returns the first rule the metrics break, as Downbeat words it, or
+// "". The fake knows only > and says nothing about other rules.
+func broken(rules []api.Assertion, metrics []string) string {
+	got := values(metrics)
+	for _, a := range rules {
+		if v, ok := got[a.Metric]; a.Op == ">" && ok && v <= a.Value {
+			return fmt.Sprintf("%s, got %v", a, v)
+		}
+	}
+	return ""
+}
+
+// apply changes c as Downbeat does for a ping of the given kind.
+func (s *Server) apply(c *api.Check, kind, broken string) {
+	if c.Status == "paused" || kind == "log" {
+		return
+	}
+	t := at
+	c.LastPingAt = &t
+	down := c.Status == "down"
+	switch {
+	case kind == "start":
+		c.RunStartedAt, c.NextDeadline = &t, deadline(c)
+		if !down {
+			c.Status = "running"
+		}
+		return
+	case broken != "" || kind == "fail" || (kind != "success" && strings.TrimLeft(kind, "0") != ""):
+		if e := (api.Event{Kind: "down", Reason: "failed"}); !down {
+			if broken != "" {
+				e.Reason, e.Detail = "assertion", broken
+			}
+			s.event(c, e)
+		}
+		c.Status, c.NextDeadline, s.failed[c.ID] = "down", nil, true
+	default:
+		if down {
+			s.event(c, api.Event{Kind: "up", Reason: "recovered"})
+		}
+		c.Status, c.NextDeadline, s.failed[c.ID] = "up", deadline(c), false
+	}
+	c.RunStartedAt = nil
 }
 
 func (s *Server) getPing(w http.ResponseWriter, r *http.Request, c *api.Check) {
@@ -300,16 +424,13 @@ func (s *Server) ping(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	body, _ := io.ReadAll(r.Body)
-	s.pings = append(s.pings, Ping{ID: int64(len(s.pings) + 1), CheckID: id, Kind: kind, RunID: r.URL.Query().Get("rid"), Body: string(body), Method: r.Method, Metrics: metrics})
+	p := Ping{ID: int64(len(s.pings) + 1), CheckID: id, Kind: kind, RunID: r.URL.Query().Get("rid"), Body: string(body), Method: r.Method, Metrics: metrics}
 	if c, ok := s.checks[id]; ok {
-		switch {
-		case kind == "start":
-			c.Status = "running"
-		case kind == "fail" || (kind != "success" && kind != "log" && strings.TrimLeft(kind, "0") != ""):
-			c.Status = "down"
-		case kind != "log":
-			c.Status = "up"
+		if kind == "success" || kind == "0" {
+			p.Broken = broken(c.Assertions, metrics)
 		}
+		s.apply(c, kind, p.Broken)
 	}
+	s.pings = append(s.pings, p)
 	w.Write([]byte("ok\n"))
 }

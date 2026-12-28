@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -196,17 +197,17 @@ func TestChecksCommands(t *testing.T) {
 	if r := runCLI(t, f, nil, "", "checks", "pause", c.ID); r.code != 0 || f.Check(c.ID).Status != "paused" {
 		t.Fatalf("pause: %+v", r)
 	}
-	if r := runCLI(t, f, nil, "", "checks", "resume", "db backup"); r.code != 0 || f.Check(c.ID).Status != "up" {
+	if r := runCLI(t, f, nil, "", "checks", "resume", "db backup"); r.code != 0 || r.stdout != "db backup: new\n" {
 		t.Fatalf("resume: %+v", r)
 	}
 	if r := runCLI(t, f, nil, "", "checks", "get", "db backup"); r.code != 0 || !strings.Contains(r.stdout, c.PingURL) {
 		t.Fatalf("get: %+v", r)
 	}
-	if r := runCLI(t, f, nil, "", "checks", "events", "db backup"); r.code != 0 || !strings.Contains(r.stdout, "failed") {
-		t.Fatalf("events: %+v", r)
-	}
 	if r := runCLI(t, f, nil, "", "ping", "7", "--check", "db backup", "--rid", "x"); r.code != 0 {
 		t.Fatalf("ping: %+v", r)
+	}
+	if r := runCLI(t, f, nil, "", "checks", "events", "db backup"); r.code != 0 || !strings.Contains(r.stdout, "failed") {
+		t.Fatalf("events: %+v", r)
 	}
 	if r := runCLI(t, f, nil, "", "checks", "pings", "db backup"); r.code != 0 || !strings.Contains(r.stdout, "fail") || !strings.Contains(r.stdout, "7") {
 		t.Fatalf("pings: %+v", r)
@@ -475,5 +476,137 @@ func TestChecksAssertions(t *testing.T) {
 	}
 	if r = runCLI(t, f, nil, "", "checks", "update", "import", "--assert", "rows ~ 1"); r.code != 2 {
 		t.Fatalf("bad rule accepted: %+v", r)
+	}
+}
+
+// lines runs a command that must succeed and returns its output line by
+// line, each split at two or more spaces, as the tables are.
+func lines(t *testing.T, f *fake.Server, args ...string) [][]string {
+	t.Helper()
+	r := runCLI(t, f, nil, "", args...)
+	if r.code != 0 {
+		t.Fatalf("%v: %+v", args, r)
+	}
+	var out [][]string
+	for l := range strings.Lines(r.stdout) {
+		out = append(out, regexp.MustCompile(` {2,}`).Split(strings.TrimSpace(l), -1))
+	}
+	return out
+}
+
+func TestNewCheckIsWatched(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	r := runCLI(t, f, nil, "", "checks", "create", "--name", "job", "--every", "1h")
+	if r.code != 0 || !strings.Contains(r.stdout, "Next deadline") || !regexp.MustCompile(`Last ping +never`).MatchString(r.stdout) ||
+		strings.Contains(r.stdout, "Run started") {
+		t.Fatalf("%+v", r)
+	}
+	// A message is not a run.
+	runCLI(t, f, nil, "", "ping", "log", "--check", "job", "-m", "hello")
+	r = runCLI(t, f, nil, "", "checks", "get", "job", "--json")
+	for _, want := range []string{`"last_ping_at": null`, `"run_started_at": null`, `"next_deadline": "`} {
+		if !strings.Contains(r.stdout, want) {
+			t.Fatalf("no %s in %s", want, r.stdout)
+		}
+	}
+}
+
+func TestDownWhileRunning(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("job")
+	runCLI(t, f, nil, "", "ping", "fail", "--check", "job")
+	runCLI(t, f, nil, "", "ping", "start", "--check", "job")
+	r := runCLI(t, f, nil, "", "checks", "get", "job")
+	if f.Check(c.ID).Status != "down" || !regexp.MustCompile(`(?m)^Run started +.* ago$`).MatchString(r.stdout) {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestPauseAndResume(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("job")
+	step := func(want string, args ...string) {
+		t.Helper()
+		if r := runCLI(t, f, nil, "", args...); r.code != 0 || f.Check(c.ID).Status != want {
+			t.Fatalf("%v: %s, want %s: %+v", args, f.Check(c.ID).Status, want, r)
+		}
+	}
+	step("up", "ping", "success", "--check", "job")
+	step("paused", "checks", "pause", "job")
+	step("up", "checks", "resume", "job")
+	step("down", "ping", "fail", "--check", "job")
+	step("paused", "checks", "pause", "job")
+	step("new", "checks", "resume", "job")
+	step("up", "ping", "success", "--check", "job")
+
+	// Newest first: the pause ended the outage, the success made no event.
+	got := lines(t, f, "checks", "events", "job")
+	if len(got) != 3 || got[1][2] != "recovered: the check was paused (muted)" || got[2][2] != "failed" {
+		t.Fatalf("events %q", got)
+	}
+	if r := runCLI(t, f, nil, "", "checks", "events", "job", "--json"); !strings.Contains(r.stdout, `"muted": true`) {
+		t.Fatalf("%+v", r)
+	}
+
+	// Refused while the CronJob is suspended, with Downbeat's own words.
+	f.Suspend(c.ID)
+	if r := runCLI(t, f, nil, "", "checks", "resume", "job"); r.code != 1 || r.stdout != "" ||
+		!strings.Contains(r.stderr, "its CronJob is suspended") || !strings.Contains(r.stderr, "422") {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestBrokenAssertion(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	if r := runCLI(t, f, nil, "", "checks", "create", "--name", "import", "--every", "1h", "--assert", "rows > 1000"); r.code != 0 {
+		t.Fatalf("%+v", r)
+	}
+	runCLI(t, f, nil, "", "ping", "0", "--check", "import", "--metric", "rows:2000")
+	// No rule broken: the table is as it always was.
+	if got := lines(t, f, "checks", "pings", "import"); len(got[0]) != 8 || got[0][7] != "METRICS" || len(got[1]) != 8 {
+		t.Fatalf("pings %q", got)
+	}
+	runCLI(t, f, nil, "", "ping", "0", "--check", "import", "--metric", "rows:412", "-m", "done")
+	got := lines(t, f, "checks", "pings", "import")
+	if len(got) != 3 || got[0][8] != "BROKEN ASSERTION" || got[1][2] != "fail" || got[1][3] != "0" ||
+		got[1][7] != "rows=412" || got[1][8] != "rows > 1000, got 412" || got[2][8] != "-" {
+		t.Fatalf("pings %q", got)
+	}
+	r := runCLI(t, f, nil, "", "checks", "pings", "import", "--json")
+	var out struct{ Pings []map[string]any }
+	if err := json.Unmarshal([]byte(r.stdout), &out); err != nil || out.Pings[0]["broken_assertion"] != "rows > 1000, got 412" {
+		t.Fatalf("%v %s", err, r.stdout)
+	}
+	if _, ok := out.Pings[1]["broken_assertion"]; ok {
+		t.Fatalf("broken_assertion on a ping that broke none: %s", r.stdout)
+	}
+	if r := runCLI(t, f, nil, "", "checks", "output", "import"); r.stdout != "done\n" ||
+		!strings.Contains(r.stderr, "exit code 0, broke rows > 1000, got 412, ping 2") {
+		t.Fatalf("%+v", r)
+	}
+	if got := lines(t, f, "checks", "events", "import"); got[1][2] != "assertion: rows > 1000, got 412" {
+		t.Fatalf("events %q", got)
+	}
+}
+
+// Downbeat can add statuses, kinds and reasons: they are shown as they are.
+func TestUnknownValues(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("job")
+	f.SetStatus(c.ID, "sleeping")
+	f.AddPing(fake.Ping{CheckID: c.ID, Kind: "retry"})
+	f.AddEvent(c.ID, api.Event{Kind: "sideways", Reason: "moonphase"})
+	for args, want := range map[string]string{
+		"checks list": "sleeping", "checks get job": "sleeping", "checks pings job": "retry",
+		"checks events job": "sideways", "checks events job --json": "moonphase",
+	} {
+		if r := runCLI(t, f, nil, "", strings.Fields(args)...); r.code != 0 || !strings.Contains(r.stdout, want) {
+			t.Errorf("%s: %+v", args, r)
+		}
 	}
 }

@@ -29,6 +29,7 @@ type Options struct {
 
 const instructions = `Downbeat watches scheduled jobs (cron, Kubernetes CronJobs, CI, long agent runs). ` +
 	`Each check expects pings on a cron schedule or at an interval and alerts when one is late, missing or reports failure. ` +
+	`A new check is watched at once: it goes down if its first run is not reported by next_deadline. ` +
 	`Tools take a check by its name or id. To report a long task of your own, call report_run with event "start" ` +
 	`before it, keep the run_id it returns, and call report_run with "success" or "fail" and that run_id after it. ` +
 	`If start returns heartbeat_seconds, call report_run with "log" and the same run_id more often than that while you work. ` +
@@ -46,41 +47,46 @@ func New(o Options) *mcp.Server {
 		Description: "The Downbeat account and role of the API key this server uses.",
 		Annotations: read}, h.whoami)
 	mcp.AddTool(s, &mcp.Tool{Name: "list_checks", Title: "List checks",
-		Description: "All checks of the account with status (new, up, running, down, paused), schedule and last ping. Optionally filter by status or by text in the name.",
+		Description: "All checks of the account with status (new, up, running, down, paused), schedule and last ping. " +
+			"new: waiting for a run that is not overdue. down: until a run succeeds, so also while the next run is in progress (run_started_at is set then). Optionally filter by status or by text in the name.",
 		Annotations: read}, h.listChecks)
 	mcp.AddTool(s, &mcp.Tool{Name: "get_check", Title: "Get a check",
-		Description: "One check in full, by name or id, including its ping URL, alert settings and next deadline.",
+		Description: "One check in full, by name or id, including its ping URL, alert settings, next deadline and the start of a run in progress (run_started_at). last_ping_at is null until the job first reports a run.",
 		Annotations: read}, h.getCheck)
 	mcp.AddTool(s, &mcp.Tool{Name: "list_pings", Title: "List a check's pings",
-		Description: "Recent pings of a check, newest first: id, kind, exit code, run time, run id, and has_body when the job sent output (read it with get_output).",
+		Description: "Recent pings of a check, newest first: id, kind, exit code, run time, run id, and has_body when the job sent output (read it with get_output). " +
+			"broken_assertion says which rule made a reported success a fail, and the value, e.g. rows > 1000, got 412. A ping with test true was sent from Downbeat, not by the job, and changed nothing about the check.",
 		Annotations: read}, h.listPings)
 	mcp.AddTool(s, &mcp.Tool{Name: "get_output", Title: "Get a run's output",
 		Description: "What a job sent with a ping: the output that downbeat run captured (its last 10 KB) or a message. Without ping_id, the newest ping that has output. Use it to see why a job failed.",
 		Annotations: read}, h.getOutput)
 	mcp.AddTool(s, &mcp.Tool{Name: "list_events", Title: "List a check's events",
-		Description: "Recent times a check went down (missed, failed, runtime) or came back up, newest first.",
+		Description: "Recent times a check went down or came back up, newest first. Reasons: missed (no run by the deadline), failed, runtime (a run took too long), stalled (no heartbeat), assertion (detail says which rule), " +
+			"recovered (a success, or a pause while down: see detail), maintenance (still down when no maintenance window covers it any more), " +
+			"flapping (alerts stop after 20 events in an hour; this one follows if the check is still down when it is under that again). New reasons can be added. muted: no alert was sent for this event.",
 		Annotations: read}, h.listEvents)
 	if o.ReadOnly {
 		return s
 	}
 
 	mcp.AddTool(s, &mcp.Tool{Name: "create_check", Title: "Create a check",
-		Description: "Make a check. Give cron (with time_zone) or interval_seconds. A new check waits for its first ping before it can go down.",
+		Description: "Make a check. Give cron (with time_zone) or interval_seconds. The check is watched at once: it goes down and alerts if no run is reported by next_deadline, the first expected run plus the grace period.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, OpenWorldHint: &f}}, h.createCheck)
 	mcp.AddTool(s, &mcp.Tool{Name: "update_check", Title: "Change a check",
 		Description: "Change only the fields given. Giving cron makes it a cron check, interval_seconds an interval check. alert_emails and channel_ids replace the lists.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, h.updateCheck)
 	mcp.AddTool(s, &mcp.Tool{Name: "pause_check", Title: "Pause a check",
-		Description: "Stop expecting pings and alerting for a check, e.g. during maintenance. Pings are still stored.",
+		Description: "Stop expecting pings and alerting for a check, e.g. during maintenance. Pings are still stored. Pausing a check that is down ends the outage, without an alert.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, h.pause(true))
 	mcp.AddTool(s, &mcp.Tool{Name: "resume_check", Title: "Resume a check",
-		Description: "Expect pings again for a paused check.",
+		Description: "Expect pings again for a paused check. It is up if its last run succeeded, otherwise new until its next success. Refused while the check's Kubernetes CronJob is suspended or the plan has no room for it.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, h.pause(false))
 	mcp.AddTool(s, &mcp.Tool{Name: "delete_check", Title: "Delete a check",
 		Description: "Delete a check with all its pings and events; its ping URL stops working. Cannot be undone. confirm_name must equal the check's name exactly. Ask the user before calling this.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &t, IdempotentHint: true, OpenWorldHint: &f}}, h.deleteCheck)
 	mcp.AddTool(s, &mcp.Tool{Name: "report_run", Title: "Report a run",
-		Description: "Send a ping to a check: start before a job (returns a run_id), then success, fail or exit_code after it with the same run_id so its run time is measured, or log to store a message. " +
+		Description: "Send a ping to a check: start before a job (returns a run_id), then success, fail or exit_code after it with the same run_id, or log to store a message. " +
+			"The run time is measured from the last start: overlapping runs of one check are not kept apart. " +
 			"A fail or non-zero exit code takes the check down and alerts its channels at once.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, OpenWorldHint: &f}}, h.reportRun)
 	return s
@@ -110,6 +116,7 @@ type CheckSummary struct {
 	TimeZone     string     `json:"time_zone,omitempty"`
 	Interval     int64      `json:"interval_seconds,omitempty"`
 	LastPingAt   *time.Time `json:"last_ping_at,omitempty"`
+	RunStartedAt *time.Time `json:"run_started_at,omitempty"`
 	NextDeadline *time.Time `json:"next_deadline,omitempty"`
 }
 
@@ -230,7 +237,8 @@ func (h *handlers) listChecks(ctx context.Context, _ *mcp.CallToolRequest, in li
 		}
 		out.Checks = append(out.Checks, CheckSummary{
 			ID: c.ID, Name: c.Name, Status: c.Status, Cron: c.Cron, TimeZone: c.TimeZone,
-			Interval: c.IntervalSeconds, LastPingAt: c.LastPingAt, NextDeadline: c.NextDeadline,
+			Interval: c.IntervalSeconds, LastPingAt: c.LastPingAt,
+			RunStartedAt: c.RunStartedAt, NextDeadline: c.NextDeadline,
 		})
 	}
 	out.Matched = len(out.Checks)

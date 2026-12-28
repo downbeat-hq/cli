@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,8 @@ Subcommands:
   list                     all checks with their status
   get CHECK                one check, with its ping URL
   create --name NAME (--cron EXPR | --every DURATION) [flags]
+                           a check is watched at once: without a first run by
+                           its next deadline it goes down and alerts
   update CHECK [flags]     change only the flags given
   pause CHECK              stop expecting pings and alerting
   resume CHECK             expect pings again
@@ -164,6 +167,9 @@ func printCheck(env Env, c *api.Check) {
 	row("Name", c.Name)
 	row("ID", c.ID)
 	row("Status", c.Status)
+	if c.RunStartedAt != nil {
+		row("Run started", ago(c.RunStartedAt, time.Now()))
+	}
 	row("Schedule", schedule(c))
 	row("Grace", FormatSeconds(c.GraceSeconds))
 	if c.MaxRuntimeSeconds > 0 {
@@ -206,6 +212,9 @@ change; --email, --channel and --assert replace the whole list ("" for
 none). An assertion is a rule on a value the job reports with its success
 (downbeat run --metric, or ping --metric): a success that breaks one counts
 as a failure. duration is the run time, measured by Downbeat.
+
+A new check is watched at once: it goes down and alerts if no run is
+reported by its next deadline, the first expected run plus the grace period.
 `
 
 func checksSave(ctx context.Context, args []string, env Env, create bool) error {
@@ -343,12 +352,22 @@ func checksSave(ctx context.Context, args []string, env Env, create bool) error 
 	return nil
 }
 
+const pauseHelp = `Stops expecting pings and alerting. Pings are still stored. Pausing a check
+that is down ends the outage, without an alert.
+`
+
+const resumeHelp = `Expects pings again; the next deadline counts from now. The check is up if
+its last run succeeded. Otherwise it is new until its next success, which
+sends no alert. Downbeat refuses to resume a check while its Kubernetes
+CronJob is suspended or the plan has no room for it.
+`
+
 func checksPause(ctx context.Context, args []string, env Env, pause bool) error {
-	verb := "resume"
+	verb, help := "resume", resumeHelp
 	if pause {
-		verb = "pause"
+		verb, help = "pause", pauseHelp
 	}
-	fs := newFlags("checks "+verb, "Usage: downbeat checks "+verb+" CHECK [--json]\n", env)
+	fs := newFlags("checks "+verb, "Usage: downbeat checks "+verb+" CHECK [--json]\n\n"+help, env)
 	asJSON, baseURL := common(fs)
 	ref, err := oneCheck(fs, args)
 	if err != nil {
@@ -400,8 +419,19 @@ func checksDelete(ctx context.Context, args []string, env Env) error {
 	return nil
 }
 
+const eventsHelp = `
+An event marked (muted) sent no alert, for example because of a maintenance
+window, or because the check was paused or already had 20 events in an hour.
+A check that is still down once the window or that limit is over alerts once,
+with the reason maintenance or flapping.
+`
+
 func checksHistory(ctx context.Context, args []string, env Env, what string) error {
-	fs := newFlags("checks "+what, "Usage: downbeat checks "+what+" CHECK [--limit N] [--json]\n", env)
+	usage := "Usage: downbeat checks " + what + " CHECK [--limit N] [--json]\n"
+	if what == "events" {
+		usage += eventsHelp
+	}
+	fs := newFlags("checks "+what, usage, env)
 	asJSON, baseURL := common(fs)
 	limit := fs.Int("limit", 20, "how many, newest first (1-100)")
 	ref, err := oneCheck(fs, args)
@@ -422,7 +452,13 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 		if *asJSON {
 			return printJSON(env.Stdout, map[string]any{"pings": pings})
 		}
-		fmt.Fprintln(tw, "ID\tTIME\tKIND\tEXIT\tRUN TIME\tRUN ID\tOUTPUT\tMETRICS")
+		// The last column is there only when a ping in the list broke a rule.
+		broken := slices.ContainsFunc(pings, func(p api.Ping) bool { return p.BrokenAssertion != "" })
+		header := "ID\tTIME\tKIND\tEXIT\tRUN TIME\tRUN ID\tOUTPUT\tMETRICS"
+		if broken {
+			header += "\tBROKEN ASSERTION"
+		}
+		fmt.Fprintln(tw, header)
 		for _, p := range pings {
 			exit, dur, rid := "-", "-", "-"
 			if p.ExitCode != nil {
@@ -450,7 +486,15 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 				}
 				metrics = strings.Join(names, " ")
 			}
-			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.ReceivedAt.Local().Format(time.DateTime), p.Kind, exit, dur, rid, out, metrics)
+			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s", p.ID, p.ReceivedAt.Local().Format(time.DateTime), p.Kind, exit, dur, rid, out, metrics)
+			if broken {
+				rule := p.BrokenAssertion
+				if rule == "" {
+					rule = "-"
+				}
+				fmt.Fprint(tw, "\t"+rule)
+			}
+			fmt.Fprintln(tw)
 		}
 		return tw.Flush()
 	}
@@ -466,6 +510,9 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 		reason := e.Reason
 		if e.Detail != "" {
 			reason += ": " + e.Detail
+		}
+		if e.Muted {
+			reason += " (muted)"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", e.At.Local().Format(time.DateTime), e.Kind, reason)
 	}
@@ -505,6 +552,9 @@ one. Ping ids are in "downbeat checks pings CHECK".
 	what := p.Kind
 	if p.ExitCode != nil {
 		what = fmt.Sprintf("exit code %d", *p.ExitCode)
+	}
+	if p.BrokenAssertion != "" {
+		what += ", broke " + p.BrokenAssertion
 	}
 	fmt.Fprintf(env.Stderr, "# %s, ping %d, %s\n", what, p.ID, p.ReceivedAt.Local().Format(time.DateTime))
 	fmt.Fprint(env.Stdout, p.Body)
