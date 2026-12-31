@@ -102,6 +102,15 @@ func ValidMetric(m string) bool {
 	return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
+// maxAgo is the most Downbeat takes as the age of an event.
+const maxAgo = 24 * time.Hour
+
+// age is how long ago t was. The monotonic clock stands still while the machine
+// sleeps, and the wall clock can be set back, so the longer of the two counts.
+func age(t time.Time) time.Duration {
+	return max(time.Since(t), time.Now().Round(0).Sub(t.Round(0)))
+}
+
 // PingAt is Ping about something that happened at at, with values the job
 // reports (name:number), checked against the check's assertions on success.
 //
@@ -153,8 +162,8 @@ func (p *Pinger) PingAt(ctx context.Context, at time.Time, pingURL string, k Kin
 			}
 			wait *= 2
 		}
-		if ago := time.Since(at); k != "start" && ago >= time.Millisecond {
-			q.Set("ago", strconv.FormatFloat(ago.Seconds(), 'f', 3, 64))
+		if ago := age(at); k != "start" && ago >= time.Millisecond {
+			q.Set("ago", strconv.FormatFloat(min(ago, maxAgo).Seconds(), 'f', 3, 64))
 		}
 		pu.RawQuery = q.Encode()
 		retry, err := p.once(ctx, pu.String(), body)

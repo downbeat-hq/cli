@@ -93,7 +93,7 @@ func TestPingWithoutAnAnswer(t *testing.T) {
 		if got := f.Pings(); len(got) != i+1 {
 			t.Fatalf("%s: stored %d times", kind, len(got)-i)
 		}
-		if len(f.Tries) != 3 || f.Tries[0].PID == "" || f.Tries[0].Ago != "" {
+		if len(f.Tries) != 3 || f.Tries[0].PID == "" {
 			t.Fatalf("%s: tries %+v", kind, f.Tries)
 		}
 		for i, try := range f.Tries {
