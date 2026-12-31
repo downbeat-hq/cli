@@ -50,7 +50,9 @@ longer than the check's maximum run time, or does not run at all.
 `downbeat` exits with the command's exit status.
 
 The job always runs, even when Downbeat cannot be reached: pings are
-retried for a while, and if they still fail a warning goes to stderr.
+retried for a while, and if they still fail a warning goes to stderr. Each
+ping has an id of its own, so Downbeat counts it once however often it was
+sent, and a report that had to wait says for how long.
 
 In a crontab, a ping URL needs no API key:
 

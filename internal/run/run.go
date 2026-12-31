@@ -91,14 +91,15 @@ func Command(ctx context.Context, argv []string, o Options) (Result, error) {
 		if o.PingURL == "" {
 			return
 		}
+		at := time.Now()
 		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.PingTimeout)
 		defer cancel()
-		err := o.Pinger.PingMetrics(pctx, o.PingURL, k, o.RunID, body, metrics)
+		err := o.Pinger.PingAt(pctx, at, o.PingURL, k, o.RunID, body, metrics)
 		var ae *api.Error
 		if err != nil && len(metrics) > 0 && errors.As(err, &ae) && ae.Status == http.StatusBadRequest {
 			// The run's result matters more than its metrics.
 			fmt.Fprintf(o.Log, "downbeat: Downbeat refused the metrics (%v); reporting the run without them\n", err)
-			err = o.Pinger.Ping(pctx, o.PingURL, k, o.RunID, body)
+			err = o.Pinger.PingAt(pctx, at, o.PingURL, k, o.RunID, body, nil)
 		}
 		if err != nil {
 			fmt.Fprintf(o.Log, "downbeat: could not report %s: %v\n", k, err)

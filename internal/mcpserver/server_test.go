@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -185,6 +186,22 @@ func TestReadOnly(t *testing.T) {
 	want := []string{"get_check", "get_output", "list_checks", "list_events", "list_pings", "whoami"}
 	if got := toolNames(t, cs); !slices.Equal(got, want) {
 		t.Fatalf("tools %v", got)
+	}
+}
+
+// A run is over when the tool is called, not once its check is found.
+func TestReportThatWaited(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	cs := connect(t, f, false)
+	f.AddCheck("job")
+	f.Took = 50 * time.Millisecond
+	for _, event := range []string{"start", "success"} {
+		call(t, cs, "report_run", map[string]any{"check": "job", "event": event}, false, nil)
+	}
+	p := f.Pings()
+	if ago, _ := strconv.ParseFloat(p[1].Ago, 64); ago < .05 || p[0].Ago != "" || p[0].PID == p[1].PID {
+		t.Fatalf("pings %+v", p)
 	}
 }
 

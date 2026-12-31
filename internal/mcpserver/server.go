@@ -378,6 +378,7 @@ func (h *handlers) deleteCheck(ctx context.Context, _ *mcp.CallToolRequest, in d
 }
 
 func (h *handlers) reportRun(ctx context.Context, _ *mcp.CallToolRequest, in reportIn) (*mcp.CallToolResult, reportOut, error) {
+	at := time.Now()
 	var kind api.Kind
 	switch in.Event {
 	case "start", "success", "fail", "log":
@@ -420,7 +421,7 @@ func (h *handlers) reportRun(ctx context.Context, _ *mcp.CallToolRequest, in rep
 	}
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := h.o.Pinger.PingMetrics(pctx, found.PingURL, kind, rid, body, metrics); err != nil {
+	if err := h.o.Pinger.PingAt(pctx, at, found.PingURL, kind, rid, body, metrics); err != nil {
 		return nil, reportOut{}, err
 	}
 	return nil, reportOut{Check: found.Name, Sent: string(kind), RunID: rid, HeartbeatSeconds: found.HeartbeatSeconds}, nil

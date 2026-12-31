@@ -30,6 +30,8 @@ type Ping struct {
 	Method  string
 	Metrics []string // name:number, as sent
 	Broken  string   // the assertion a success broke
+	PID     string   // the id of this one ping
+	Ago     string   // as sent, "" for none
 }
 
 // at is the time of everything that happens in the fake.
@@ -49,6 +51,13 @@ type Server struct {
 	seq       int
 	// FailPings makes the next n pings answer 503.
 	FailPings int
+	// LoseAnswers makes the next n pings end without an answer, though they
+	// are stored.
+	LoseAnswers int
+	// Took is how long every request takes.
+	Took time.Duration
+	// Tries are all requests for a ping, also those that failed.
+	Tries []Ping
 	// RefuseMetrics makes pings with metrics answer 400.
 	RefuseMetrics bool
 }
@@ -219,6 +228,7 @@ func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		time.Sleep(s.Took)
 		h(w, r)
 	}
 }
@@ -388,6 +398,17 @@ func (s *Server) apply(c *api.Check, kind, broken string) {
 	c.RunStartedAt = nil
 }
 
+// reported is what a ping of this kind reports: an exit code is a success or a
+// failure.
+func reported(kind string) string {
+	if n, err := strconv.Atoi(kind); err == nil && n == 0 {
+		return "success"
+	} else if err == nil {
+		return "fail"
+	}
+	return kind
+}
+
 func (s *Server) getPing(w http.ResponseWriter, r *http.Request, c *api.Check) {
 	id, _ := strconv.ParseInt(r.PathValue("ping"), 10, 64)
 	for _, p := range s.pings {
@@ -402,6 +423,13 @@ func (s *Server) getPing(w http.ResponseWriter, r *http.Request, c *api.Check) {
 func (s *Server) ping(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	kind := r.PathValue("kind")
+	if kind == "" {
+		kind = "success"
+	}
+	q := r.URL.Query()
+	s.Tries = append(s.Tries, Ping{Kind: kind, PID: q.Get("pid"), Ago: q.Get("ago")})
+	time.Sleep(s.Took)
 	if s.FailPings > 0 {
 		s.FailPings--
 		http.Error(w, "try again", http.StatusServiceUnavailable)
@@ -412,11 +440,7 @@ func (s *Server) ping(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	kind := r.PathValue("kind")
-	if kind == "" {
-		kind = "success"
-	}
-	metrics := r.URL.Query()["metric"]
+	metrics := q["metric"]
 	for _, m := range metrics {
 		if !api.ValidMetric(m) || s.RefuseMetrics {
 			http.Error(w, "bad metric", http.StatusBadRequest)
@@ -424,7 +448,18 @@ func (s *Server) ping(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	body, _ := io.ReadAll(r.Body)
-	p := Ping{ID: int64(len(s.pings) + 1), CheckID: id, Kind: kind, RunID: r.URL.Query().Get("rid"), Body: string(body), Method: r.Method, Metrics: metrics}
+	if s.LoseAnswers > 0 {
+		s.LoseAnswers--
+		defer panic(http.ErrAbortHandler)
+	}
+	p := Ping{ID: int64(len(s.pings) + 1), CheckID: id, Kind: kind, RunID: q.Get("rid"), Body: string(body), Method: r.Method, Metrics: metrics,
+		PID: q.Get("pid"), Ago: q.Get("ago")}
+	if p.PID != "" && slices.ContainsFunc(s.pings, func(o Ping) bool {
+		return o.CheckID == id && o.PID == p.PID && reported(o.Kind) == reported(kind)
+	}) {
+		w.Write([]byte("ok\n")) // stored already
+		return
+	}
 	if c, ok := s.checks[id]; ok {
 		if kind == "success" || kind == "0" {
 			p.Broken = broken(c.Assertions, metrics)
