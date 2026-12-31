@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +74,43 @@ func TestPingRetries(t *testing.T) {
 	got := f.Pings()
 	if b := got[len(got)-1].Body; len(b) != api.MaxPingBody || b[len(b)-1] != 'z' {
 		t.Fatalf("body length %d", len(b))
+	}
+}
+
+// A ping whose answer is lost is sent again and counts once.
+func TestPingWithoutAnAnswer(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("job")
+	p := api.NewPinger("test")
+	p.Backoff = 20 * time.Millisecond
+	pids := map[string]bool{}
+	for i, kind := range []api.Kind{"start", "0", "3", "log"} {
+		f.Tries, f.LoseAnswers = nil, 2
+		if err := p.Ping(context.Background(), c.PingURL, kind, "r1", nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.Pings(); len(got) != i+1 {
+			t.Fatalf("%s: stored %d times", kind, len(got)-i)
+		}
+		if len(f.Tries) != 3 || f.Tries[0].PID == "" {
+			t.Fatalf("%s: tries %+v", kind, f.Tries)
+		}
+		for i, try := range f.Tries {
+			if try.PID != f.Tries[0].PID {
+				t.Errorf("%s: another id on try %d", kind, i+1)
+			}
+			// Pauses of 20 and 40 ms. The job waits for its start ping, so
+			// a start is never in the past.
+			ago, _ := strconv.ParseFloat(try.Ago, 64)
+			if least := []float64{0, .02, .06}[i]; kind == "start" && try.Ago != "" || kind != "start" && ago < least || ago > 5 {
+				t.Errorf("%s: ago %q on try %d", kind, try.Ago, i+1)
+			}
+		}
+		pids[f.Tries[0].PID] = true
+	}
+	if len(pids) != 4 {
+		t.Errorf("%d ids for 4 pings", len(pids))
 	}
 }
 

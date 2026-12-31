@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"math"
@@ -74,10 +75,11 @@ func PingURL(base string, k Kind, rid string) (string, error) {
 	return u.String(), nil
 }
 
-// Ping sends one ping and returns once Downbeat has stored it. body may be
-// nil; only its last MaxPingBody bytes are sent.
+// Ping sends one ping about something that happens now and returns once
+// Downbeat has stored it. body may be nil; only its last MaxPingBody bytes are
+// sent.
 func (p *Pinger) Ping(ctx context.Context, pingURL string, k Kind, rid string, body []byte) error {
-	return p.PingMetrics(ctx, pingURL, k, rid, body, nil)
+	return p.PingAt(ctx, time.Now(), pingURL, k, rid, body, nil)
 }
 
 // MaxMetrics is how many metrics one ping may carry.
@@ -100,9 +102,23 @@ func ValidMetric(m string) bool {
 	return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
-// PingMetrics is Ping with values the job reports (name:number), checked
-// against the check's assertions on success.
-func (p *Pinger) PingMetrics(ctx context.Context, pingURL string, k Kind, rid string, body []byte, metrics []string) error {
+// maxAgo is the most Downbeat takes as the age of an event.
+const maxAgo = 24 * time.Hour
+
+// age is how long ago t was. The monotonic clock stands still while the machine
+// sleeps, and the wall clock can be set back, so the longer of the two counts.
+func age(t time.Time) time.Duration {
+	return max(time.Since(t), time.Now().Round(0).Sub(t.Round(0)))
+}
+
+// PingAt is Ping about something that happened at at, with values the job
+// reports (name:number), checked against the check's assertions on success.
+//
+// Each try carries the same random id, so Downbeat stores the ping once also
+// when only its answer was lost. It says as well how long ago at is, so that
+// the run time does not grow by the wait. A start does not: the job begins when
+// its start ping is through, not when that was first tried.
+func (p *Pinger) PingAt(ctx context.Context, at time.Time, pingURL string, k Kind, rid string, body []byte, metrics []string) error {
 	if !ValidKind(k) {
 		return fmt.Errorf("unknown ping kind %q", k)
 	}
@@ -113,18 +129,18 @@ func (p *Pinger) PingMetrics(ctx context.Context, pingURL string, k Kind, rid st
 	if len(metrics) > MaxMetrics {
 		return fmt.Errorf("%d metrics: at most %d go with one ping", len(metrics), MaxMetrics)
 	}
-	if len(metrics) > 0 {
-		pu, _ := url.Parse(u)
-		q := pu.Query()
-		for _, m := range metrics {
-			if !ValidMetric(m) {
-				return fmt.Errorf("bad metric %q: use name:number, e.g. rows:1200", m)
-			}
-			q.Add("metric", m)
-		}
-		pu.RawQuery = q.Encode()
-		u = pu.String()
+	pu, err := url.Parse(u)
+	if err != nil {
+		return err
 	}
+	q := pu.Query()
+	for _, m := range metrics {
+		if !ValidMetric(m) {
+			return fmt.Errorf("bad metric %q: use name:number, e.g. rows:1200", m)
+		}
+		q.Add("metric", m)
+	}
+	q.Set("pid", rand.Text())
 	if len(body) > MaxPingBody {
 		body = body[len(body)-MaxPingBody:]
 	}
@@ -146,7 +162,11 @@ func (p *Pinger) PingMetrics(ctx context.Context, pingURL string, k Kind, rid st
 			}
 			wait *= 2
 		}
-		retry, err := p.once(ctx, u, body)
+		if ago := age(at); k != "start" && ago >= time.Millisecond {
+			q.Set("ago", strconv.FormatFloat(min(ago, maxAgo).Seconds(), 'f', 3, 64))
+		}
+		pu.RawQuery = q.Encode()
+		retry, err := p.once(ctx, pu.String(), body)
 		if err == nil {
 			return nil
 		}

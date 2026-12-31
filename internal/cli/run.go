@@ -207,13 +207,14 @@ func cmdPing(ctx context.Context, args []string, env Env) error {
 	default:
 		body = []byte(*msg)
 	}
+	at := time.Now() // before the check is looked up, after all of stdin
 	pingURL, err := t.resolve(ctx, env)
 	if err != nil {
 		return err
 	}
 	pctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	return api.NewPinger(UserAgent()).PingMetrics(pctx, pingURL, kind, *rid, body, metrics)
+	return api.NewPinger(UserAgent()).PingAt(pctx, at, pingURL, kind, *rid, body, metrics)
 }
 
 func cmdWhoami(ctx context.Context, args []string, env Env) error {

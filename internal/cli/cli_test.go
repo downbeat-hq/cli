@@ -7,8 +7,10 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/downbeat-hq/cli/internal/api"
 	"github.com/downbeat-hq/cli/internal/fake"
@@ -300,6 +302,31 @@ func TestChecksOutput(t *testing.T) {
 	f.AddCheck("quiet")
 	if r := runCLI(t, f, nil, "", "checks", "output", "quiet"); r.code != 1 || !strings.Contains(r.stderr, "none of the last 100") {
 		t.Fatalf("%+v", r)
+	}
+}
+
+// A ping's event is before whatever the command does until the first try: here
+// it looks up the check, or has the metrics refused.
+func TestPingsThatWaited(t *testing.T) {
+	needSh(t)
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("job")
+	f.Took = 50 * time.Millisecond
+	f.RefuseMetrics = true
+	runCLI(t, f, nil, "", "ping", "success", "--check", c.Name)
+	runCLI(t, f, nil, "", "ping", "start", "--check", c.Name)
+	runCLI(t, f, nil, "", "run", "--ping-url", c.PingURL, "--metric", "rows:1", "--", "true")
+	var got []string
+	for _, p := range f.Pings() {
+		waited := "0"
+		if ago, _ := strconv.ParseFloat(p.Ago, 64); ago >= .05 {
+			waited = "waited"
+		}
+		got = append(got, p.Kind+" "+waited)
+	}
+	if want := "success waited, start 0, start 0, 0 waited"; strings.Join(got, ", ") != want {
+		t.Fatalf("got %s, want %s", strings.Join(got, ", "), want)
 	}
 }
 
