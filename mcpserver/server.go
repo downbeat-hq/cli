@@ -48,6 +48,15 @@ type Options struct {
 	Once bool
 	// Version is the server's own version, for clients to show.
 	Version string
+	// Allowed says whether an operation of the API, by its operationId, is for
+	// the callers of this server, such as those with one role: the description
+	// gives roles only in its prose. A tool is left out unless every operation
+	// it calls is allowed. It is asked while the server is built. Nil allows
+	// all. This is no access control: the API must still check every request.
+	//
+	// The API needs no key for pings (ping, pingStart and so on, behind
+	// report_run), so decide those on purpose.
+	Allowed func(operationID string) bool
 	// ReadOnly leaves out every tool that changes something, pings
 	// included.
 	ReadOnly bool
@@ -60,10 +69,13 @@ const aboutDownbeat = `Downbeat watches scheduled jobs (cron, Kubernetes CronJob
 	`Each check expects pings on a cron schedule or at an interval and alerts when one is late, missing or reports failure. `
 
 const aboutChecks = `A new check is watched at once: it goes down if its first run is not reported by next_deadline. ` +
-	`Tools take a check by its name or id. To report a long task of your own, call report_run with event "start" ` +
+	`Tools take a check by its name or id. `
+
+const aboutReporting = `To report a long task of your own, call report_run with event "start" ` +
 	`before it, keep the run_id it returns, and call report_run with "success" or "fail" and that run_id after it. ` +
-	`If start returns heartbeat_seconds, call report_run with "log" and the same run_id more often than that while you work. ` +
-	`A check's ping_url and email_address are secrets: do not show them to others or write them into public places. `
+	`If start returns heartbeat_seconds, call report_run with "log" and the same run_id more often than that while you work. `
+
+const aboutSecrets = `A check's ping_url and email_address are secrets: do not show them to others or write them into public places. `
 
 const aboutOthers = `Other tools take ids: get them from the list tools, also check_ids and channel_ids. ` +
 	`Ask the user before you delete, remove or revoke anything. ` +
@@ -90,39 +102,49 @@ func (t *Tools) Server(o Options) (*mcp.Server, error) {
 	if o.Key == nil && o.Transport == nil {
 		return nil, errors.New("mcpserver: give a Key, or a Transport that knows the caller")
 	}
-	areas := o.Only
-	if len(areas) == 0 {
-		areas = t.Areas()
+	b := &builder{o: o, areas: o.Only, filled: map[string]bool{}, client: newClient(o)}
+	if len(b.areas) == 0 {
+		b.areas = t.Areas()
 	}
+	f := false
+	read := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &f}
+	addByHand(b, "", &mcp.Tool{Name: "whoami", Title: "Who am I",
+		Description: "The Downbeat account and role of the API key this server uses.",
+		Annotations: read}, whoami)
+	b.addCheckTools(read)
+	for _, op := range t.ops {
+		add(b, op.area, op.calls(), op.tool, op.call)
+	}
+
+	areas := slices.DeleteFunc(slices.Clone(b.areas), func(a string) bool { return !b.filled[a] })
 	instructions := aboutDownbeat
 	if slices.Contains(areas, checksArea) {
 		instructions += aboutChecks
+		if b.allowed(calls("report_run")) {
+			instructions += aboutReporting
+		}
+		instructions += aboutSecrets
 	}
 	instructions += aboutOthers + strings.Join(areas, ", ") + "."
-	b := &builder{o: o, client: newClient(o)}
-	b.server = mcp.NewServer(&mcp.Implementation{Name: "downbeat", Title: "Downbeat", Version: o.Version},
+	s := mcp.NewServer(&mcp.Implementation{Name: "downbeat", Title: "Downbeat", Version: o.Version},
 		&mcp.ServerOptions{Instructions: instructions})
-	f := false
-	read := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &f}
-	add(b, &mcp.Tool{Name: "whoami", Title: "Who am I",
-		Description: "The Downbeat account and role of the API key this server uses.",
-		Annotations: read}, whoami)
-	if slices.Contains(areas, checksArea) {
-		b.addCheckTools(read)
+	for _, addTo := range b.tools {
+		addTo(s)
 	}
-	for _, op := range t.ops {
-		if slices.Contains(areas, op.area) && (op.tool.Annotations.ReadOnlyHint || !o.ReadOnly) {
-			add(b, op.tool, op.call)
-		}
-	}
-	return b.server, nil
+	return s, nil
 }
 
-// A builder adds tools to a server.
+// A builder collects the tools of a server.
 type builder struct {
-	server *mcp.Server
 	o      Options
+	areas  []string        // those asked for
+	filled map[string]bool // those with a tool
+	tools  []func(*mcp.Server)
 	client client // without a key
+}
+
+func (b *builder) allowed(operations []string) bool {
+	return b.o.Allowed == nil || !slices.ContainsFunc(operations, func(id string) bool { return !b.o.Allowed(id) })
 }
 
 // A client calls the API for one caller.
@@ -141,10 +163,15 @@ func newClient(o Options) client {
 	return c
 }
 
-// add adds a tool. Each call of it gets a client of its own, so that no call
-// can meet the key of another.
-func add[In, Out any](b *builder, t *mcp.Tool, call func(context.Context, *client, In) (Out, error)) {
-	mcp.AddTool(b.server, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (_ *mcp.CallToolResult, out Out, err error) {
+// add adds a tool that calls these operations, unless the options leave it
+// out. A tool without an area is in all. Each call of it gets a client of its
+// own, so that no call can meet the key of another.
+func add[In, Out any](b *builder, area string, operations []string, t *mcp.Tool, call func(context.Context, *client, In) (Out, error)) {
+	if area != "" && !slices.Contains(b.areas, area) || b.o.ReadOnly && !t.Annotations.ReadOnlyHint || !b.allowed(operations) {
+		return
+	}
+	b.filled[area] = true
+	handler := func(ctx context.Context, req *mcp.CallToolRequest, in In) (_ *mcp.CallToolResult, out Out, err error) {
 		cl := b.client
 		if b.o.Key != nil {
 			if cl.APIKey, err = b.o.Key(ctx, req); err != nil {
@@ -156,52 +183,71 @@ func add[In, Out any](b *builder, t *mcp.Tool, call func(context.Context, *clien
 		}
 		out, err = call(ctx, &cl, in)
 		return nil, out, err
-	})
+	}
+	b.tools = append(b.tools, func(s *mcp.Server) { mcp.AddTool(s, t, handler) })
+}
+
+func addByHand[In, Out any](b *builder, area string, t *mcp.Tool, call func(context.Context, *client, In) (Out, error)) {
+	add(b, area, calls(t.Name), t, call)
+}
+
+// calls lists the operations that a tool written by hand calls: those it stands
+// for, and those that find a check by its name or the newest output.
+func calls(tool string) []string {
+	var ids []string
+	for id, e := range leftOut {
+		if e.tool == tool {
+			ids = append(ids, id)
+		}
+	}
+	switch tool {
+	case "whoami", "list_checks", "create_check":
+		return ids
+	case "get_output":
+		ids = append(ids, "listPings")
+	}
+	return append(ids, "getCheck", "listChecks")
 }
 
 // addCheckTools adds the tools written by hand, except whoami. Each stands in
 // for the operations that leftOut names it for.
 func (b *builder) addCheckTools(read *mcp.ToolAnnotations) {
 	t, f := true, false
-	add(b, &mcp.Tool{Name: "list_checks", Title: "List checks",
+	addByHand(b, checksArea, &mcp.Tool{Name: "list_checks", Title: "List checks",
 		Description: "All checks of the account with status (new, up, running, down, paused), schedule and last ping. " +
 			"new: waiting for a run that is not overdue. down: until a run succeeds, so also while the next run is in progress (run_started_at is set then). Optionally filter by status or by text in the name.",
 		Annotations: read}, listChecks)
-	add(b, &mcp.Tool{Name: "get_check", Title: "Get a check",
+	addByHand(b, checksArea, &mcp.Tool{Name: "get_check", Title: "Get a check",
 		Description: "One check in full, by name or id, including its ping URL, alert settings, next deadline and the start of a run in progress (run_started_at). last_ping_at is null until the job first reports a run.",
 		Annotations: read}, getCheck)
-	add(b, &mcp.Tool{Name: "list_pings", Title: "List a check's pings",
+	addByHand(b, checksArea, &mcp.Tool{Name: "list_pings", Title: "List a check's pings",
 		Description: "Recent pings of a check, newest first: id, kind, exit code, run time, run id, and has_body when the job sent output (read it with get_output). " +
 			"broken_assertion says which rule made a reported success a fail, and the value, e.g. rows > 1000, got 412. A ping with test true was sent from Downbeat, not by the job, and changed nothing about the check.",
 		Annotations: read}, listPings)
-	add(b, &mcp.Tool{Name: "get_output", Title: "Get a run's output",
+	addByHand(b, checksArea, &mcp.Tool{Name: "get_output", Title: "Get a run's output",
 		Description: "What a job sent with a ping: the output that downbeat run captured (its last 10 KB) or a message. Without ping_id, the newest ping that has output. Use it to see why a job failed.",
 		Annotations: read}, getOutput)
-	add(b, &mcp.Tool{Name: "list_events", Title: "List a check's events",
+	addByHand(b, checksArea, &mcp.Tool{Name: "list_events", Title: "List a check's events",
 		Description: "Recent times a check went down or came back up, newest first. Reasons: missed (no run by the deadline), failed, runtime (a run took too long), stalled (no heartbeat), assertion (detail says which rule), " +
 			"recovered (a success, or a pause while down: see detail), maintenance (still down when no maintenance window covers it any more), " +
 			"flapping (alerts stop after 20 events in an hour; this one follows if the check is still down when it is under that again). New reasons can be added. muted: no alert was sent for this event; otherwise alerts says how it went for each address and channel.",
 		Annotations: read}, listEvents)
-	if b.o.ReadOnly {
-		return
-	}
-
-	add(b, &mcp.Tool{Name: "create_check", Title: "Create a check",
+	addByHand(b, checksArea, &mcp.Tool{Name: "create_check", Title: "Create a check",
 		Description: "Make a check. Give cron (with time_zone) or interval_seconds. The check is watched at once: it goes down and alerts if no run is reported by next_deadline, the first expected run plus the grace period.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, OpenWorldHint: &f}}, createCheck)
-	add(b, &mcp.Tool{Name: "update_check", Title: "Change a check",
+	addByHand(b, checksArea, &mcp.Tool{Name: "update_check", Title: "Change a check",
 		Description: "Change only the fields given. Giving cron makes it a cron check, interval_seconds an interval check. alert_emails, channel_ids, assertions and email_keywords replace what is there.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, updateCheck)
-	add(b, &mcp.Tool{Name: "pause_check", Title: "Pause a check",
+	addByHand(b, checksArea, &mcp.Tool{Name: "pause_check", Title: "Pause a check",
 		Description: "Stop expecting pings and alerting for a check, e.g. during maintenance. Pings are still stored. Pausing a check that is down ends the outage, without an alert.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, pauseCheck(true))
-	add(b, &mcp.Tool{Name: "resume_check", Title: "Resume a check",
+	addByHand(b, checksArea, &mcp.Tool{Name: "resume_check", Title: "Resume a check",
 		Description: "Expect pings again for a paused check. It is up if its last run succeeded, otherwise new until its next success. Refused while the check's Kubernetes CronJob is suspended or the plan has no room for it.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, pauseCheck(false))
-	add(b, &mcp.Tool{Name: "delete_check", Title: "Delete a check",
+	addByHand(b, checksArea, &mcp.Tool{Name: "delete_check", Title: "Delete a check",
 		Description: "Delete a check with all its pings and events; its ping URL stops working. Cannot be undone. confirm_name must equal the check's name exactly. Ask the user before calling this.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &t, IdempotentHint: true, OpenWorldHint: &f}}, deleteCheck)
-	add(b, &mcp.Tool{Name: "report_run", Title: "Report a run",
+	addByHand(b, checksArea, &mcp.Tool{Name: "report_run", Title: "Report a run",
 		Description: "Send a ping to a check: start before a job (returns a run_id), then success, fail or exit_code after it with the same run_id, or log to store a message. " +
 			"The run time is measured from the last start: overlapping runs of one check are not kept apart. " +
 			"A fail or non-zero exit code takes the check down and alerts its channels at once.",

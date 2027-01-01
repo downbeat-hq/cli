@@ -546,6 +546,14 @@ func readable(props object) string {
 
 // ---- calls ----
 
+// calls lists the operations that a call of the tool sends.
+func (t *apiTool) calls() []string {
+	if t.confirm != nil {
+		return []string{t.op.ID, t.confirm.from.ID}
+	}
+	return []string{t.op.ID}
+}
+
 // call sends the operation with the arguments in, which fit the tool's input
 // schema, and returns the API's answer.
 func (t *apiTool) call(ctx context.Context, cl *client, in map[string]json.RawMessage) (any, error) {

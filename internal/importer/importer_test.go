@@ -348,3 +348,64 @@ func TestOnce(t *testing.T) {
 		}
 	}
 }
+
+func toolNames(t *testing.T, cs *mcp.ClientSession) string {
+	t.Helper()
+	res, err := cs.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, tl := range res.Tools {
+		names = append(names, tl.Name)
+	}
+	slices.Sort(names)
+	return strings.Join(names, " ")
+}
+
+// A role sees the tools whose operations it may all use, and cannot call the
+// others.
+func TestAllowed(t *testing.T) {
+	const reads = "get_check get_output list_checks list_events list_pings whoami"
+	read := []string{"getMe", "listChecks", "getCheck", "listPings", "getPing", "listEvents"}
+	for name, c := range map[string]struct {
+		allowed []string
+		want    string
+		areas   string
+		reports bool
+	}{
+		"viewer":          {append([]string{"listChannels", "getChannel"}, read...), "get_channel " + strings.Replace(reads, "list_checks", "list_channels list_checks", 1), "checks, channels", false},
+		"no channels":     {read, reads, "checks", false},
+		"only channels":   {[]string{"getMe", "listChannels"}, "list_channels whoami", "channels", false},
+		"some pings":      {append([]string{"ping", "pingStart"}, read...), reads, "checks", false},
+		"reports":         {append([]string{"ping", "pingStart", "pingFail", "pingExitCode", "pingLog"}, read...), strings.Replace(reads, "whoami", "report_run whoami", 1), "checks", true},
+		"no name to read": {[]string{"getMe", "deleteChannel", "pauseCheck"}, "whoami", "", false},
+		"no way to find":  {[]string{"getMe", "listPings", "getPing", "listChecks"}, "list_checks whoami", "checks", false},
+		"a deleter":       {[]string{"getMe", "deleteChannel", "getChannel"}, "delete_channel get_channel whoami", "channels", false},
+		"nothing":         {nil, "", "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := &transport{}
+			cs := connect(t, serve(t, mcpserver.Options{Key: fromContext, Transport: d,
+				Allowed: func(id string) bool { return slices.Contains(c.allowed, id) }}, true), "dbk_1")
+			if got := toolNames(t, cs); got != c.want {
+				t.Errorf("tools %s\nwant  %s", got, c.want)
+			}
+			if s := cs.InitializeResult().Instructions; !strings.HasSuffix(s, "offered: "+c.areas+".") || strings.Contains(s, "report_run") != c.reports {
+				t.Errorf("instructions %s", s)
+			}
+			if text, bad := call(cs, "create_channel", map[string]any{"name": "x"}); !bad {
+				t.Errorf("create_channel: %s", text)
+			}
+			if r := d.requests(); len(r) > 0 {
+				t.Errorf("sent %d requests", len(r))
+			}
+		})
+	}
+	// It goes together with the other filters.
+	cs := connect(t, serve(t, mcpserver.Options{Key: fromContext, ReadOnly: true, Only: []string{"channels"},
+		Allowed: func(id string) bool { return id != "getChannel" }}, true), "dbk_1")
+	if got := toolNames(t, cs); got != "list_channels whoami" {
+		t.Errorf("tools %s", got)
+	}
+}
