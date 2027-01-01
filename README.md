@@ -167,7 +167,7 @@ Kubernetes agent sends. By area:
 | Area | Tools |
 | --- | --- |
 | `checks` | the tools in the next table |
-| `channels` | `list_channels`, `get_channel`, `create_channel`, `update_channel`, `delete_channel`, `test_channel`, `connect_telegram` |
+| `channels` | `list_channels`, `get_channel`, `create_channel`, `update_channel`, `delete_channel`, `test_channel`, `connect_telegram`, `list_alert_emails`, `update_alert_email` |
 | `maintenance` | `list_maintenance_windows`, `get_maintenance_window`, `create_maintenance_window`, `update_maintenance_window`, `end_maintenance_window`, `delete_maintenance_window` |
 | `status-pages` | `list_status_pages`, `get_status_page`, `create_status_page`, `update_status_page`, `delete_status_page` |
 | `kubernetes` | `list_clusters`, `get_cluster`, `delete_cluster`, `forget_agent` |
