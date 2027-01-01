@@ -167,11 +167,11 @@ type Check struct {
 }
 
 // EmailKeywords say what an email to a check's address reports, by words in
-// its subject.
+// its subject. With none, every email is a success.
 type EmailKeywords struct {
-	Success []string `json:"success" jsonschema:"a subject with one of these is a success"`
-	Fail    []string `json:"fail" jsonschema:"a subject with one of these is a failure; checked first"`
-	Start   []string `json:"start" jsonschema:"a subject with one of these starts a run"`
+	Success []string `json:"success,omitzero" jsonschema:"a subject with one of these is a success"`
+	Fail    []string `json:"fail,omitzero" jsonschema:"a subject with one of these is a failure; checked first"`
+	Start   []string `json:"start,omitzero" jsonschema:"a subject with one of these starts a run"`
 }
 
 // Kubernetes names the CronJob a check made by the agent watches.

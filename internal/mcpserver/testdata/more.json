@@ -1,0 +1,58 @@
+{
+  "paths": {
+    "/api/v1/checks/{id}/test-ping": {"post": {
+      "operationId": "sendTestPing", "summary": "Send a test ping", "tags": ["Checks"],
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+      "responses": {"204": {"description": "Done; no body"}}}},
+    "/api/v1/checks/next-runs": {"get": {
+      "operationId": "previewNextRuns", "summary": "Preview the next runs of a schedule", "tags": ["Checks"],
+      "parameters": [
+        {"name": "cron", "in": "query", "schema": {"type": "string"}, "example": "0 3 * * *"},
+        {"name": "interval_seconds", "in": "query", "schema": {"type": "integer"}},
+        {"name": "count", "in": "query", "schema": {"type": "integer"}, "example": 3}],
+      "responses": {"200": {"description": "OK", "content": {"application/json": {
+        "schema": {"type": "object", "properties": {"next_runs": {"type": "array", "items": {"type": "string"}}}},
+        "example": {"next_runs": ["2026-12-15T23:00:00Z"]}}}}}}},
+    "/api/v1/channels/{id}/test": {"post": {
+      "operationId": "testChannel", "summary": "Send a test alert", "tags": ["Alert channels"],
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}],
+      "responses": {"204": {"description": "Done; no body"}}}},
+    "/api/v1/channels/telegram": {"post": {
+      "operationId": "connectTelegram", "summary": "Connect Telegram", "tags": ["Alert channels"],
+      "responses": {"201": {"description": "Created", "content": {"application/json": {
+        "schema": {"type": "object", "properties": {"url": {"type": "string"}}},
+        "example": {"url": "https://t.me/ExampleBot?start=abc"}}}}}}},
+    "/api/v1/clusters/{id}/agents/{agent}": {"delete": {
+      "operationId": "forgetAgent", "summary": "Forget an agent", "tags": ["Kubernetes"],
+      "parameters": [
+        {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
+        {"name": "agent", "in": "path", "required": true, "schema": {"type": "string"}}],
+      "responses": {"204": {"description": "Done; no body"}}}},
+    "/api/v1/members/{id}": {"get": {
+      "operationId": "getMember", "summary": "Get a member", "tags": ["People"],
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+      "responses": {"200": {"description": "OK", "content": {"application/json": {
+        "schema": {"$ref": "#/components/schemas/Member"},
+        "example": {"id": "mem_1", "email": "sam@example.com", "role": "editor", "joined_at": "2026-12-15T03:00:12Z"}}}}}}},
+    "/api/v1/invites/{id}/resend": {"post": {
+      "operationId": "resendInvite", "summary": "Send an invite again", "tags": ["People"],
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+      "responses": {"200": {"description": "OK", "content": {"application/json": {
+        "schema": {"$ref": "#/components/schemas/Invite"}, "example": {"sent": true}}}}}}},
+    "/api/v1/log-drains/{name}": {"put": {
+      "operationId": "setHTTPLogDrain", "summary": "Set a log drain", "tags": ["Log drains"],
+      "parameters": [
+        {"name": "name", "in": "path", "required": true, "schema": {"type": "string"}},
+        {"name": "tag", "in": "query", "schema": {"type": "array", "items": {"type": "string"}}}],
+      "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LogDrain"}}}},
+      "responses": {"200": {"description": "OK", "content": {"application/json": {
+        "schema": {"$ref": "#/components/schemas/LogDrain"}, "example": {"name": "new"}}}}}}}
+  },
+  "components": {"schemas": {
+    "LogDrain": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
+      "name": {"type": "string", "maxLength": 9},
+      "confirm_name": {"type": "string"},
+      "tag": {"type": "string"},
+      "lines": {"type": "integer", "format": "int64"}}}
+  }}
+}

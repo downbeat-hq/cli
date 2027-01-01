@@ -209,7 +209,7 @@ type createIn struct {
 	Assertions        []api.Assertion    `json:"assertions,omitempty" jsonschema:"rules on values the job reports with its success (report_run metrics), at most 10; a success that breaks one counts as a failure"`
 	AlertEmails       []string           `json:"alert_emails,omitempty" jsonschema:"addresses that get alerts"`
 	ChannelIDs        []int64            `json:"channel_ids,omitempty" jsonschema:"ids of Slack, Telegram, ntfy, Pushover and webhook channels to alert, from list_channels"`
-	EmailKeywords     *api.EmailKeywords `json:"email_keywords,omitempty" jsonschema:"for jobs that report by email (to the check's email_address): words in the subject that say what it reports"`
+	EmailKeywords     *api.EmailKeywords `json:"email_keywords,omitempty" jsonschema:"for jobs that report by email (to the check's email_address): words in the subject that say what it reports; without any, every email is a success"`
 }
 
 type updateIn struct {
@@ -224,7 +224,7 @@ type updateIn struct {
 	Assertions        *[]api.Assertion   `json:"assertions,omitempty" jsonschema:"replaces the rules on reported values; empty for none"`
 	AlertEmails       *[]string          `json:"alert_emails,omitempty" jsonschema:"replaces the addresses that get alerts; empty for none"`
 	ChannelIDs        *[]int64           `json:"channel_ids,omitempty" jsonschema:"replaces the Slack, Telegram, ntfy, Pushover and webhook channels to alert, by id from list_channels; empty for none"`
-	EmailKeywords     *api.EmailKeywords `json:"email_keywords,omitempty" jsonschema:"replaces the words in the subject of an email to the check's email_address that say what it reports"`
+	EmailKeywords     *api.EmailKeywords `json:"email_keywords,omitempty" jsonschema:"replaces all three lists of words in the subject of an email to the check's email_address that say what it reports; a list left out is cleared, so {} makes every email a success"`
 }
 
 type deleteIn struct {
@@ -360,6 +360,16 @@ func limit(n int) int {
 	return n
 }
 
+// keywords sends a list left out as an empty one, which is what the API takes
+// it for.
+func keywords(k *api.EmailKeywords) *api.EmailKeywords {
+	if k == nil {
+		return nil
+	}
+	list := func(l []string) []string { return append([]string{}, l...) }
+	return &api.EmailKeywords{Success: list(k.Success), Fail: list(k.Fail), Start: list(k.Start)}
+}
+
 func (h *handlers) createCheck(ctx context.Context, _ *mcp.CallToolRequest, in createIn) (*mcp.CallToolResult, checkOut, error) {
 	if (in.Cron == "") == (in.IntervalSeconds == 0) {
 		return nil, checkOut{}, errors.New("give cron or interval_seconds, one of them")
@@ -368,7 +378,7 @@ func (h *handlers) createCheck(ctx context.Context, _ *mcp.CallToolRequest, in c
 		Name: in.Name, Cron: in.Cron, IntervalSeconds: in.IntervalSeconds, TimeZone: in.TimeZone,
 		GraceSeconds: in.GraceSeconds, MaxRuntimeSeconds: in.MaxRuntimeSeconds,
 		HeartbeatSeconds: in.HeartbeatSeconds, Assertions: in.Assertions,
-		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs, EmailKeywords: in.EmailKeywords,
+		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs, EmailKeywords: keywords(in.EmailKeywords),
 	})
 	if err != nil {
 		return nil, checkOut{}, err
@@ -381,7 +391,7 @@ func (h *handlers) updateCheck(ctx context.Context, _ *mcp.CallToolRequest, in u
 		Name: in.Name, Cron: in.Cron, IntervalSeconds: in.IntervalSeconds, TimeZone: in.TimeZone,
 		GraceSeconds: in.GraceSeconds, MaxRuntimeSeconds: in.MaxRuntimeSeconds,
 		HeartbeatSeconds: in.HeartbeatSeconds, Assertions: in.Assertions,
-		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs, EmailKeywords: in.EmailKeywords,
+		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs, EmailKeywords: keywords(in.EmailKeywords),
 	}
 	if p == (api.CheckPatch{}) {
 		return nil, checkOut{}, errors.New("nothing to change: give at least one field besides check")

@@ -53,7 +53,7 @@ func TestMCP(t *testing.T) {
 			t.Errorf("no %s in %v", name, all)
 		}
 	}
-	if got := tools("--read-only", "--only", "channels"); !slices.Equal(got, []string{"get_channel", "list_channels", "whoami"}) {
+	if got := tools("--read-only", "--only", "channels"); !slices.Contains(got, "list_channels") || slices.Contains(got, "create_channel") || slices.Contains(got, "list_checks") {
 		t.Errorf("tools %v", got)
 	}
 

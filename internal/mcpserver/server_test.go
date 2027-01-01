@@ -68,11 +68,7 @@ func TestTools(t *testing.T) {
 	defer f.Close()
 	cs := connect(t, f, false)
 
-	want := []string{"create_check", "delete_check", "get_check", "get_output", "list_checks", "list_events", "list_pings",
-		"pause_check", "report_run", "resume_check", "update_check", "whoami"}
-	if got := toolNames(t, cs); !slices.Equal(got, want) {
-		t.Fatalf("tools %v", got)
-	}
+	has(t, toolNames(t, cs), append(append([]string{"whoami"}, byHandRead...), byHandChange...), []string{"create_channel"})
 
 	var created struct{ Check api.Check }
 	call(t, cs, "create_check", map[string]any{"name": "agent: refactor", "interval_seconds": 3600, "grace_seconds": 120}, false, &created)
@@ -174,10 +170,7 @@ func TestReadOnly(t *testing.T) {
 	f := fake.New()
 	defer f.Close()
 	cs := connect(t, f, true)
-	want := []string{"get_check", "get_output", "list_checks", "list_events", "list_pings", "whoami"}
-	if got := toolNames(t, cs); !slices.Equal(got, want) {
-		t.Fatalf("tools %v", got)
-	}
+	has(t, toolNames(t, cs), append([]string{"whoami"}, byHandRead...), byHandChange)
 }
 
 // A run is over when the tool is called, not once its check is found.

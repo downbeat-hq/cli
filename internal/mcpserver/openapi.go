@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -138,6 +139,7 @@ type operation struct {
 		Description string `json:"description"`
 		Schema      object `json:"schema"`
 	} `json:"parameters"`
+	Servers     []any `json:"servers"`
 	RequestBody *struct {
 		Required bool    `json:"required"`
 		Content  content `json:"content"`
@@ -151,10 +153,10 @@ type content map[string]struct {
 	Schema object `json:"schema"`
 }
 
-// words splits an operationId: createAPIKey is create, api, key.
-func (o *operation) words() []string {
+// words splits a name: createAPIKey is create, api, key.
+func words(name string) []string {
 	var b strings.Builder
-	rs := []rune(o.ID)
+	rs := []rune(name)
 	for i, r := range rs {
 		if i > 0 && unicode.IsUpper(r) && (!unicode.IsUpper(rs[i-1]) || i+1 < len(rs) && unicode.IsLower(rs[i+1])) {
 			b.WriteByte('_')
@@ -168,11 +170,11 @@ func (o *operation) toolName() string {
 	if e, ok := leftOut[o.ID]; ok {
 		return e.tool
 	}
-	return strings.Join(o.words(), "_")
+	return strings.Join(words(o.ID), "_")
 }
 
-func (o *operation) about(words ...string) bool {
-	return slices.ContainsFunc(o.words(), func(w string) bool { return slices.Contains(words, w) })
+func (o *operation) about(any ...string) bool {
+	return slices.ContainsFunc(words(o.ID), func(w string) bool { return slices.Contains(any, w) })
 }
 
 // reads reports whether the operation changes nothing.
@@ -182,7 +184,7 @@ func (o *operation) reads() bool { return o.method == http.MethodGet }
 // tool needs confirm_name.
 func (o *operation) deletes() bool {
 	return o.method == http.MethodDelete ||
-		!o.reads() && slices.Contains([]string{"delete", "remove", "revoke", "cancel", "forget", "leave"}, o.words()[0])
+		!o.reads() && slices.Contains([]string{"delete", "remove", "revoke", "cancel", "forget", "leave"}, words(o.ID)[0])
 }
 
 // reachesOut reports whether the operation writes to people or to another
@@ -192,12 +194,17 @@ func (o *operation) reachesOut() bool {
 		o.about("invite", "send", "resend", "test", "connect", "link", "telegram", "notify")
 }
 
+// money matches what has to do with paying, in lower case. Plan and card only
+// count at the start of a word: explain and discard have them too. It may
+// match too much: then a test asks for a decision, and no tool is made.
+var money = regexp.MustCompile(`bill|subscri|promo|redeem|checkout|payment|paddle|upgrad|downgrad|coupon|voucher|invoic|refund|credit|\bplan|\bcard`)
+
 // changesBilling reports whether the operation changes what the account pays
 // for. Only a person does that, in the web app, so it never becomes a tool,
 // whatever the API offers.
 func (o *operation) changesBilling() bool {
-	return !o.reads() && (slices.Contains(o.Tags, "Billing") || strings.Contains(o.path, "/billing") ||
-		o.about("billing", "plan", "subscription", "promo", "redeem", "checkout", "payment", "card"))
+	text := o.ID + " " + o.path + " " + strings.Join(o.Tags, " ")
+	return !o.reads() && money.MatchString(strings.Join(words(text), " "))
 }
 
 // answer returns the schema of what the operation answers with, nil for no
@@ -213,7 +220,8 @@ func (o *operation) answer() (schema object, status string) {
 
 // schema returns s with every $ref replaced by what it names, and without
 // what no client needs: examples, and formats that only say how big a number
-// is. A schema inside itself becomes one that allows anything.
+// is. Defaults go too: the MCP library would send them, and so change what
+// nobody asked to change. A schema inside itself becomes one that allows anything.
 func (d *description) schema(s object, inside ...string) (object, error) {
 	out := object{}
 	if ref, ok := s["$ref"].(string); ok {
@@ -234,8 +242,8 @@ func (d *description) schema(s object, inside ...string) (object, error) {
 		switch v := v.(type) {
 		case object:
 			switch k {
-			case "example":
-			case "default", "const":
+			case "example", "default":
+			case "const":
 				out[k] = v
 			case "properties", "patternProperties", "$defs":
 				named := object{}
@@ -251,7 +259,7 @@ func (d *description) schema(s object, inside ...string) (object, error) {
 			}
 		case []any:
 			switch k {
-			case "examples":
+			case "examples", "default":
 			case "allOf", "anyOf", "oneOf", "prefixItems":
 				list := make([]any, len(v))
 				for i, p := range v {
@@ -265,7 +273,7 @@ func (d *description) schema(s object, inside ...string) (object, error) {
 				out[k] = v
 			}
 		default:
-			if k != "$ref" && k != "example" && v != "int32" && v != "int64" {
+			if k != "$ref" && k != "example" && k != "default" && !(k == "format" && (v == "int32" || v == "int64")) {
 				out[k] = v
 			}
 		}
@@ -359,8 +367,20 @@ func (d *description) tool(op *operation) (*apiTool, error) {
 	if op.ID == "" || op.Summary == "" || len(op.Tags) == 0 {
 		return nil, fmt.Errorf("it needs an operationId, a summary and a tag")
 	}
+	if err := op.odd(); err != nil {
+		return nil, err
+	}
 	t := &apiTool{op: op, area: areaOf(op.Tags[0]), query: map[string]string{}, body: map[string]string{}}
 	props, required := object{}, []any{}
+	add := func(arg string, schema any, needed bool) error {
+		if _, ok := props[arg]; ok {
+			return fmt.Errorf("two arguments would be called %s", arg)
+		}
+		if props[arg] = schema; needed {
+			required = append(required, arg)
+		}
+		return nil
+	}
 	for _, p := range op.Parameters {
 		s, err := d.schema(p.Schema)
 		if err != nil {
@@ -377,8 +397,8 @@ func (d *description) tool(op *operation) (*apiTool, error) {
 		default:
 			return nil, fmt.Errorf("parameter %q is in %q, not in the path or the query", p.Name, p.In)
 		}
-		if props[p.Name] = s; p.Required {
-			required = append(required, p.Name)
+		if err := add(p.Name, s, p.Required); err != nil {
+			return nil, err
 		}
 	}
 	if op.RequestBody != nil {
@@ -398,9 +418,9 @@ func (d *description) tool(op *operation) (*apiTool, error) {
 			if _, ok := props[arg]; ok || arg == "confirm_name" {
 				arg = "body_" + name // the path or the query has this name too
 			}
-			props[arg], t.body[arg] = fields[name], name
-			if op.RequestBody.Required && slices.Contains(needed, any(name)) {
-				required = append(required, arg)
+			t.body[arg] = name
+			if err := add(arg, fields[name], op.RequestBody.Required && slices.Contains(needed, any(name))); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -423,16 +443,55 @@ func (d *description) tool(op *operation) (*apiTool, error) {
 			what = "the " + t.confirm.field + " of what it belongs to (it has none itself)"
 		}
 		what += ", exactly as " + t.confirm.from.toolName() + " returns it"
-		props["confirm_name"] = object{"type": "string", "description": "To confirm: " + what + "."}
-		required = append(required, "confirm_name")
+		if err := add("confirm_name", object{"type": "string", "description": "To confirm: " + what + "."}, true); err != nil {
+			return nil, err
+		}
 		t.tool.Description += "\n\nAsk the user before calling this. confirm_name must be " + what + "."
 	}
 	if secrets := d.secretsMade(op); len(secrets) > 0 {
 		t.tool.Description += "\n\nThe secret in the answer (" + strings.Join(secrets, ", ") + ") is shown only this once. " +
 			"Hand it to the user or to where it is needed, and never repeat it in a public place such as a log, a ticket or a commit."
 	}
-	t.tool.InputSchema = object{"type": "object", "properties": props, "required": required, "additionalProperties": false}
+	input := object{"type": "object", "properties": props, "additionalProperties": false}
+	if len(required) > 0 {
+		input["required"] = required
+	}
+	t.tool.InputSchema = input
 	return t, nil
+}
+
+// odd says what about the request or the answer a tool has no way to handle.
+func (o *operation) odd() error {
+	if !strings.HasPrefix(o.path, "/api/") || len(o.Servers) > 0 {
+		return fmt.Errorf("it is not under /api/ on the server of the others")
+	}
+	if !slices.Contains([]string{"GET", "POST", "PUT", "PATCH", "DELETE"}, o.method) {
+		return fmt.Errorf("there is no rule for its method")
+	}
+	for status, r := range o.Responses {
+		for kind := range r.Content {
+			if strings.HasPrefix(status, "2") && kind != "application/json" {
+				return fmt.Errorf("it answers with %s, not JSON", kind)
+			}
+		}
+	}
+	var inPath, params []string
+	for _, p := range strings.Split(o.path, "/") {
+		if strings.ContainsAny(p, "{}") {
+			inPath = append(inPath, p)
+		}
+	}
+	for _, p := range o.Parameters {
+		if p.In == "path" {
+			params = append(params, "{"+p.Name+"}")
+		}
+	}
+	slices.Sort(inPath)
+	slices.Sort(params)
+	if !slices.Equal(inPath, params) {
+		return fmt.Errorf("its path has %v and its path parameters are %v", inPath, params)
+	}
+	return nil
 }
 
 // secretsMade names the secrets in the answer of an operation that makes
@@ -481,7 +540,8 @@ func (d *description) nameOf(op *operation) *nameSource {
 		}
 		if arr, ok := props[list].(object); ok {
 			items, _ := arr["items"].(object)
-			if f := readable(d.properties(items)); f != "" {
+			fields := d.properties(items)
+			if f := readable(fields); f != "" && fields["id"] != nil {
 				return &nameSource{from: get, list: list, id: id, field: f}
 			}
 		}
@@ -602,7 +662,9 @@ func fill(path string, in map[string]json.RawMessage) (string, error) {
 		}
 		name := strings.Trim(p, "{}")
 		v := text(in[name])
-		if v == "" || v == "." || v == ".." { // would be another path
+		// Any of these could lead to another path, also when it is escaped: a
+		// proxy may undo that. No id has one.
+		if v == "" || v == "." || v == ".." || strings.ContainsAny(v, `/\%?#`) {
 			return "", fmt.Errorf("%s must be an id, not %q", name, v)
 		}
 		parts[i] = url.PathEscape(v)

@@ -11,6 +11,9 @@ func NewFrom(o Options, description []byte) (*mcp.Server, error) {
 	return newServer(o, ops), nil
 }
 
+// Money is money.
+var Money = money
+
 // LeftOut is leftOut: the covering tool, or "" for none, by operationId.
 func LeftOut() map[string]string {
 	out := map[string]string{}

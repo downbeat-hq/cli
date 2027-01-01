@@ -21,7 +21,7 @@ type Described struct {
 	*httptest.Server
 	mu       sync.Mutex
 	requests []Request
-	refuse   map[string]refusal
+	answers  map[string]answer
 }
 
 // Request is one request that Described got.
@@ -29,12 +29,13 @@ type Request struct {
 	Operation string
 	Path      string // as sent, still escaped
 	Query     url.Values
-	Body      any // nil for none
+	Body      any    // nil for none
+	Raw       string // the body as sent
 }
 
-type refusal struct {
-	status  int
-	message string
+type answer struct {
+	status int
+	body   any
 }
 
 // NewDescribed starts a fake for an OpenAPI description.
@@ -46,7 +47,7 @@ func NewDescribed(description []byte) (*Described, error) {
 			Parameters []struct {
 				Name, In string
 				Required bool
-				Schema   struct{ Type string }
+				Schema   struct{ Type any }
 			}
 			RequestBody *struct {
 				Content map[string]struct{ Schema json.RawMessage }
@@ -61,7 +62,7 @@ func NewDescribed(description []byte) (*Described, error) {
 	if err := json.Unmarshal(description, &d); err != nil {
 		return nil, err
 	}
-	s := &Described{refuse: map[string]refusal{}}
+	s := &Described{answers: map[string]answer{}}
 	mux := http.NewServeMux()
 	for path, methods := range d.Paths {
 		for method, op := range methods {
@@ -103,6 +104,7 @@ func NewDescribed(description []byte) (*Described, error) {
 					}
 					return nil
 				}
+				got.Raw = string(data)
 				if err := json.Unmarshal(data, &got.Body); err != nil {
 					return err
 				}
@@ -125,8 +127,8 @@ func NewDescribed(description []byte) (*Described, error) {
 					return
 				}
 				s.requests = append(s.requests, got)
-				if no, ok := s.refuse[op.ID]; ok {
-					write(w, no.status, map[string]string{"error": no.message})
+				if a, ok := s.answers[op.ID]; ok {
+					write(w, a.status, a.body)
 					return
 				}
 				for status, answer := range op.Responses {
@@ -150,9 +152,14 @@ func NewDescribed(description []byte) (*Described, error) {
 
 // Refuse makes an operation answer with an error from now on.
 func (s *Described) Refuse(operation string, status int, message string) {
+	s.Answer(operation, status, map[string]string{"error": message})
+}
+
+// Answer makes an operation answer with body from now on.
+func (s *Described) Answer(operation string, status int, body any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.refuse[operation] = refusal{status, message}
+	s.answers[operation] = answer{status, body}
 }
 
 // Requests returns the requests that fitted the description since the last
