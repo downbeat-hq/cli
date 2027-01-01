@@ -2,7 +2,6 @@ package mcpserver
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -11,19 +10,11 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 
 	"github.com/downbeat-hq/cli/internal/api"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-// openapiJSON is the public description of the API, as the app serves it at
-// /api/v1/openapi.json. Every operation in it becomes a tool, unless leftOut
-// names it. CLAUDE.md says how to refresh it.
-//
-//go:embed openapi.json
-var openapiJSON []byte
 
 // An exception is why an operation gets no tool made from the description.
 type exception struct {
@@ -71,18 +62,6 @@ func areaOf(tag string) string {
 	return strings.ReplaceAll(strings.ToLower(tag), " ", "-")
 }
 
-// described returns the tools made from the embedded description.
-var described = sync.OnceValues(func() ([]*apiTool, error) { return apiTools(openapiJSON) })
-
-// Areas lists the areas that --only can name.
-func Areas() []string {
-	ops, err := described()
-	if err != nil {
-		panic(err) // as in New
-	}
-	return areasOf(ops)
-}
-
 // areasOf lists the areas of ops in the order of the description, those of the
 // tools written by hand first.
 func areasOf(ops []*apiTool) []string {
@@ -95,9 +74,12 @@ func areasOf(ops []*apiTool) []string {
 	return areas
 }
 
-// ParseAreas reads areas separated by commas.
-func ParseAreas(s string) ([]string, error) {
-	known := Areas()
+// Areas lists the areas that Options.Only can name.
+func (t *Tools) Areas() []string { return areasOf(t.ops) }
+
+// ParseAreas reads areas separated by commas, for Options.Only.
+func (t *Tools) ParseAreas(s string) ([]string, error) {
+	known := t.Areas()
 	var out []string
 	for a := range strings.SplitSeq(s, ",") {
 		a = strings.ToLower(strings.TrimSpace(a))

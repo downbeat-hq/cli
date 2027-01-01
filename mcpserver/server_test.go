@@ -11,6 +11,7 @@ import (
 
 	"github.com/downbeat-hq/cli/internal/api"
 	"github.com/downbeat-hq/cli/internal/fake"
+	"github.com/downbeat-hq/cli/internal/openapi"
 	"github.com/downbeat-hq/cli/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -20,7 +21,7 @@ func connect(t *testing.T, f *fake.Server, readOnly bool) *mcp.ClientSession {
 	t.Helper()
 	p := api.NewPinger("test")
 	p.Backoff = time.Millisecond
-	return connectTo(t, mcpserver.New(mcpserver.Options{Client: api.New(f.URL, fake.Key, "test"), Pinger: p, Version: "test",
+	return connectTo(t, load(t, openapi.JSON).Server(mcpserver.Options{Client: api.New(f.URL, fake.Key, "test"), Pinger: p, Version: "test",
 		ReadOnly: readOnly, Only: []string{"checks"}}))
 }
 

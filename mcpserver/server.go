@@ -48,16 +48,23 @@ const aboutOthers = `Other tools take ids: get them from the list tools, also ch
 	`Billing can be read here; only a person can change it, in the web app. The same goes for how people sign in. ` +
 	`Areas of the tools offered: `
 
-// New builds the server with its tools.
-func New(o Options) *mcp.Server {
-	ops, err := described()
+// Tools are the tools for an API description. One value can make any number of
+// servers, also at the same time.
+type Tools struct{ ops []*apiTool }
+
+// Load makes the tools for description, an OpenAPI description of the Downbeat
+// API in JSON. It fails on an operation that it has no rule for.
+func Load(description []byte) (*Tools, error) {
+	ops, err := apiTools(description)
 	if err != nil {
-		panic(err) // the description is part of the program, and tested
+		return nil, err
 	}
-	return newServer(o, ops)
+	return &Tools{ops}, nil
 }
 
-func newServer(o Options, ops []*apiTool) *mcp.Server {
+// Server builds a server with the tools that o leaves in.
+func (t *Tools) Server(o Options) *mcp.Server {
+	ops := t.ops
 	areas := o.Only
 	if len(areas) == 0 {
 		areas = areasOf(ops)

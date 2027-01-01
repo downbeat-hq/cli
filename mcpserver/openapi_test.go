@@ -18,6 +18,7 @@ import (
 
 	"github.com/downbeat-hq/cli/internal/api"
 	"github.com/downbeat-hq/cli/internal/fake"
+	"github.com/downbeat-hq/cli/internal/openapi"
 	"github.com/downbeat-hq/cli/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -60,11 +61,7 @@ type schema struct {
 
 func embedded(t *testing.T) (doc, []byte) {
 	t.Helper()
-	b, err := os.ReadFile("openapi.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return parse(t, b), b
+	return parse(t, openapi.JSON), openapi.JSON
 }
 
 // everyDescription runs a test on the embedded description, and on one with
@@ -206,21 +203,22 @@ func describedFake(t *testing.T, description []byte, o mcpserver.Options) (*fake
 	}
 	t.Cleanup(f.Close)
 	o.Client, o.Pinger = api.New(f.URL, fake.Key, "test"), api.NewPinger("test")
-	s, err := mcpserver.NewFrom(o, description)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return f, connectTo(t, s)
+	return f, connectTo(t, load(t, description).Server(o))
 }
 
 // offered starts a server that can reach nothing, to look at its tools.
 func offered(t *testing.T, description []byte, o mcpserver.Options) *mcp.ClientSession {
 	t.Helper()
-	s, err := mcpserver.NewFrom(o, description)
+	return connectTo(t, load(t, description).Server(o))
+}
+
+func load(t *testing.T, description []byte) *mcpserver.Tools {
+	t.Helper()
+	all, err := mcpserver.Load(description)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return connectTo(t, s)
+	return all
 }
 
 func tools(t *testing.T, cs *mcp.ClientSession) map[string]*mcp.Tool {
@@ -640,7 +638,7 @@ func TestNewOperations(t *testing.T) {
 			{"schema": {"properties": {"things": {"items": {"properties": {"name": {}}}}}}}}}}}},
 			"/api/v1/things/{id}": {"delete": {"operationId": "deleteThing", "summary": "s", "tags": ["T"], "parameters": [` + id + `]}}}`},
 	} {
-		if _, err := mcpserver.NewFrom(mcpserver.Options{}, []byte(`{"paths": `+c[1]+`}`)); err == nil || !strings.Contains(err.Error(), c[0]) {
+		if _, err := mcpserver.Load([]byte(`{"paths": ` + c[1] + `}`)); err == nil || !strings.Contains(err.Error(), c[0]) {
 			t.Errorf("want %q, got %v", c[0], err)
 		}
 	}
@@ -651,7 +649,7 @@ func TestNewOperations(t *testing.T) {
 		"not a JSON object":           `{"/api/v1/things": {"post": {"operationId": "upload", "summary": "s", "tags": ["T"], "requestBody": {"content": {"text/plain": {}}}}}}`,
 		"needs an operationId":        `{"/api/v1/things": {"get": {"summary": "s", "tags": ["T"]}}}`,
 	} {
-		if _, err := mcpserver.NewFrom(mcpserver.Options{}, []byte(`{"paths": `+paths+`}`)); err == nil || !strings.Contains(err.Error(), what) {
+		if _, err := mcpserver.Load([]byte(`{"paths": ` + paths + `}`)); err == nil || !strings.Contains(err.Error(), what) {
 			t.Errorf("want %q, got %v", what, err)
 		}
 	}
@@ -792,17 +790,18 @@ func testReadOnlyAndOnly(t *testing.T, d doc, b []byte) {
 }
 
 func TestParseAreas(t *testing.T) {
+	all := load(t, openapi.JSON)
 	want := []string{"checks", "channels", "maintenance", "status-pages", "kubernetes", "people", "service-accounts", "billing", "account"}
 	for _, a := range want {
-		if !slices.Contains(mcpserver.Areas(), a) {
-			t.Errorf("no area %s in %v", a, mcpserver.Areas())
+		if !slices.Contains(all.Areas(), a) {
+			t.Errorf("no area %s in %v", a, all.Areas())
 		}
 	}
-	if got, err := mcpserver.ParseAreas("checks, Status-Pages"); err != nil || !slices.Equal(got, []string{"checks", "status-pages"}) {
+	if got, err := all.ParseAreas("checks, Status-Pages"); err != nil || !slices.Equal(got, []string{"checks", "status-pages"}) {
 		t.Errorf("%v %v", got, err)
 	}
 	for _, s := range []string{"", "checks,", "chanels"} {
-		if _, err := mcpserver.ParseAreas(s); err == nil || !strings.Contains(err.Error(), strings.Join(mcpserver.Areas(), ", ")) {
+		if _, err := all.ParseAreas(s); err == nil || !strings.Contains(err.Error(), strings.Join(all.Areas(), ", ")) {
 			t.Errorf("%q: %v", s, err)
 		}
 	}

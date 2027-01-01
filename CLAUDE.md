@@ -10,12 +10,13 @@ addresses, internal hostnames, keys or anything else from the private
   and the fake in `internal/fake` together.
 - `downbeat run` must never stop a job from running or change its exit
   status because Downbeat is unreachable.
-- MCP tools live in `mcpserver`. Those for checks are written by hand
-  in `server.go`, each with a test. `openapi.go` makes one for every other
-  operation in `openapi.json`, the public API description. Tools that change
+- MCP tools live in `mcpserver`, a public package. Those for checks are
+  written by hand in `server.go`, each with a test. `openapi.go` makes one for
+  every other operation in the public API description, which is
+  `internal/openapi/openapi.json` for `downbeat mcp`. Tools that change
   something are left out by `--read-only`, and none may change billing.
 - When the API changes, refresh the description and run the tests:
-  `curl -fsS https://app.downbeat.sh/api/v1/openapi.json | jq . > mcpserver/openapi.json`.
+  `curl -fsS https://app.downbeat.sh/api/v1/openapi.json | jq . > internal/openapi/openapi.json`.
   New operations become tools by themselves. Add them to the table in
   `README.md`. A test fails when an operation has neither a tool nor a reason
   in `leftOut`, when a tool for checks lacks a field, and when the
