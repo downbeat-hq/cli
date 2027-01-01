@@ -3,6 +3,7 @@ package mcpserver_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -170,6 +171,9 @@ func TestReadOnly(t *testing.T) {
 	defer f.Close()
 	cs := connect(t, f, true)
 	has(t, toolNames(t, cs), append([]string{"whoami"}, byHandRead...), byHandChange)
+	if s := cs.InitializeResult().Instructions; strings.Contains(s, "report_run") || !strings.Contains(s, "by its name or id") {
+		t.Errorf("instructions %s", s)
+	}
 }
 
 // A run is over when the tool is called, not once its check is found.
@@ -306,5 +310,41 @@ func TestPanicOutsideTools(t *testing.T) {
 	res, err := o.Catch(func(context.Context, string, mcp.Request) (mcp.Result, error) { panic("oops") })(t.Context(), "tools/list", nil)
 	if res != nil || err == nil || strings.Contains(err.Error(), "oops") || heard != "tools/list: oops" {
 		t.Errorf("%v, %v, heard %q", res, err, heard)
+	}
+}
+
+// Whatever the request is, the panic ends here.
+func TestPanicInOddCall(t *testing.T) {
+	for _, req := range []mcp.Request{&mcp.CallToolRequest{}, (*mcp.CallToolRequest)(nil)} {
+		var heard string
+		o := mcpserver.Options{Panicked: func(_ context.Context, where string, _ any, _ []byte) { heard = where }}
+		res, err := o.Catch(func(context.Context, string, mcp.Request) (mcp.Result, error) { panic("oops") })(t.Context(), "tools/call", req)
+		if r, ok := res.(*mcp.CallToolResult); err != nil || !ok || !r.IsError || heard != "tools/call" {
+			t.Errorf("%v, %v, heard %q", res, err, heard)
+		}
+	}
+}
+
+// Old programs can still have a panic that recover returns nil for.
+func TestPanicWithNil(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	heard := false
+	o := mcpserver.Options{Panicked: func(context.Context, string, any, []byte) { heard = true }}
+	_, err := o.Catch(func(context.Context, string, mcp.Request) (mcp.Result, error) { panic(nil) })(t.Context(), "tools/list", nil)
+	if err == nil || !heard {
+		t.Errorf("%v, heard %v", err, heard)
+	}
+}
+
+// The key that the example takes from a call.
+func TestBearerKey(t *testing.T) {
+	for header, want := range map[string]string{"": "", "Bearer dbk_1": "dbk_1", "bearer  dbk_1 ": "dbk_1", "Basic dXNlcjpwYXNz": "", "dbk_1": "", "Bearer": "", "Bearerdbk_1": ""} {
+		req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: http.Header{"Authorization": {header}}}}
+		if got, err := bearerKey(t.Context(), req); got != want || err != nil {
+			t.Errorf("%q: %q, %v", header, got, err)
+		}
+	}
+	if got, err := bearerKey(t.Context(), &mcp.CallToolRequest{}); got != "" || err != nil {
+		t.Errorf("no extra: %q, %v", got, err)
 	}
 }

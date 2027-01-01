@@ -212,6 +212,8 @@ func (p *Pinger) once(ctx context.Context, u string, body []byte) (retry bool, e
 		return false, fmt.Errorf("ping: unknown ping URL (HTTP 404): was the check deleted?")
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 		return true, fmt.Errorf("ping: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	case resp.StatusCode >= 300 && resp.StatusCode <= 399:
+		return false, &Error{Status: resp.StatusCode, Message: "ping: " + redirects}
 	default:
 		return false, &Error{Status: resp.StatusCode, Message: "ping: " + strings.TrimSpace(string(msg))}
 	}

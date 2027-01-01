@@ -11,6 +11,18 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// bearerKey returns the key that came with a call, "" when none did.
+func bearerKey(_ context.Context, req *mcp.CallToolRequest) (string, error) {
+	if req.Extra == nil {
+		return "", nil // not over HTTP
+	}
+	scheme, key, _ := strings.Cut(req.Extra.Header.Get("Authorization"), " ")
+	if !strings.EqualFold(scheme, "Bearer") {
+		return "", nil
+	}
+	return strings.TrimSpace(key), nil
+}
+
 // A server over HTTP for many callers, each with an API key of their own.
 func Example() {
 	description, err := os.ReadFile("openapi.json")
@@ -22,9 +34,8 @@ func Example() {
 		log.Fatal(err)
 	}
 	server, err := tools.Server(mcpserver.Options{
-		Key: func(_ context.Context, req *mcp.CallToolRequest) (string, error) {
-			return strings.TrimPrefix(req.Extra.Header.Get("Authorization"), "Bearer "), nil
-		},
+		Key:       bearerKey,
+		Shared:    true,
 		UserAgent: "my-server/1.0",
 		Once:      true,
 		Panicked: func(_ context.Context, where string, value any, stack []byte) {

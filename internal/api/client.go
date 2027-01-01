@@ -55,6 +55,10 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("%s (HTTP %d)", e.Message, e.Status)
 }
 
+// redirects is what went wrong when an HTTP client that follows no redirects
+// gets one.
+const redirects = "this address redirects, and redirects are not followed: use the address it leads to"
+
 // IsNotFound reports whether err is a 404 from the API.
 func IsNotFound(err error) bool {
 	var e *Error
@@ -109,6 +113,9 @@ func (c *Client) Call(ctx context.Context, method, path string, in any) (json.Ra
 		}
 		if json.Unmarshal(data, &msg) == nil {
 			e.Message = msg.Error
+		}
+		if resp.StatusCode < 400 {
+			e.Message = redirects
 		}
 		if e.Message == "" {
 			e.Message = strings.TrimSpace(http.StatusText(resp.StatusCode))

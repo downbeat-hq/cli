@@ -945,6 +945,12 @@ func TestMissing(t *testing.T) {
 	kind["enum"] = append(kind["enum"].([]any), "pager")
 	list := at("paths", "/api/v1/checks/{id}/events", "get")
 	list["parameters"] = append(list["parameters"].([]any), map[string]any{"name": "since", "in": "query", "schema": text})
+	for _, p := range list["parameters"].([]any) { // a schema by its name
+		if p := p.(map[string]any); p["name"] == "limit" {
+			p["schema"] = map[string]any{"$ref": "#/components/schemas/Limit"}
+		}
+	}
+	at("components", "schemas")["Limit"] = map[string]any{"properties": map[string]any{"unit": text}}
 	ping := at("paths", "/ping/{key}/log", "post")
 	ping["parameters"] = append(ping["parameters"].([]any), map[string]any{"name": "level", "in": "query", "schema": text})
 	delete(at("paths"), "/api/v1/checks/{id}/pause")
@@ -959,6 +965,7 @@ func TestMissing(t *testing.T) {
 		"get_check does not return kubernetes.zone (getCheck)",
 		"whoami does not return team (getMe)",
 		"get_output does not return truncated (getPing)",
+		"list_events does not take limit.unit (listEvents)",
 		"list_events does not take since (listEvents)",
 		"list_events does not return events.alerts.tries (listEvents)",
 		"pause_check: the description has no operation pauseCheck",

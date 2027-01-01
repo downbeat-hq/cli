@@ -78,16 +78,23 @@ func (t *Tools) Areas() []string { return areasOf(t.ops) }
 
 // ParseAreas reads areas separated by commas, for Options.Only.
 func (t *Tools) ParseAreas(s string) ([]string, error) {
-	known := t.Areas()
 	var out []string
 	for a := range strings.SplitSeq(s, ",") {
 		a = strings.ToLower(strings.TrimSpace(a))
-		if !slices.Contains(known, a) {
-			return nil, fmt.Errorf("unknown area %q: use one or more of %s", a, strings.Join(known, ", "))
+		if err := t.known(a); err != nil {
+			return nil, err
 		}
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+// known is an error when there is no such area.
+func (t *Tools) known(area string) error {
+	if all := t.Areas(); !slices.Contains(all, area) {
+		return fmt.Errorf("unknown area %q: use one or more of %s", area, strings.Join(all, ", "))
+	}
+	return nil
 }
 
 // ---- the description ----

@@ -34,8 +34,8 @@ import (
 type Options struct {
 	// Key returns the API key, or another bearer token, of whoever makes this
 	// call of a tool. It is asked at every call, and what it returns is used for
-	// that call only. Its error, and an empty key, end the call before anything
-	// is sent; the caller sees the error.
+	// that call only. Its error, and an empty or blank key, end the call before
+	// anything is sent; the caller sees the error.
 	//
 	// A server over HTTP finds the caller in req.Extra.Header. What its
 	// middleware put in the request's context is in ctx, but only with the
@@ -46,9 +46,9 @@ type Options struct {
 	// knows the caller from the request's context.
 	Key func(ctx context.Context, req *mcp.CallToolRequest) (string, error)
 	// Transport sends the requests to the API and to the ping URLs. Their
-	// context comes from the context of the tool call. The caller sees its
-	// errors. When nil it is http.DefaultTransport, which takes a proxy from the
-	// environment.
+	// context comes from the context of the tool call. Redirects are not
+	// followed: they are an error. The caller sees the errors. When nil it is
+	// http.DefaultTransport, which takes a proxy from the environment.
 	Transport http.RoundTripper
 	// BaseURL is the address of the API, https://app.downbeat.sh when empty.
 	BaseURL string
@@ -60,9 +60,18 @@ type Options struct {
 	// Panicked hears of a panic: in which tool, or which MCP method when it was
 	// not in a tool, what it was, and the stack. The panic ends that call only,
 	// and the caller learns no more than that something went wrong. Nil ignores
-	// the details. A panic in a goroutine that Transport or Key starts is not
-	// caught.
+	// the details, and a panic of Panicked itself is ignored too.
+	//
+	// Not caught, so the end of the process: a panic in middleware added after
+	// Server returned, which runs around all this, and one in another goroutine
+	// than the one that handles the request, such as one that Transport starts.
 	Panicked func(ctx context.Context, where string, value any, stack []byte)
+	// Shared is for a server with many callers, over HTTP. It tells clients that
+	// the list of tools never changes while the server runs, so that they do
+	// not wait for news: subscriptions/listen ends at once instead of holding a
+	// connection open. And it marks that list and the instructions as private
+	// to the caller, because a server for another role has others.
+	Shared bool
 	// Version is the server's own version, for clients to show.
 	Version string
 	// Allowed says whether an operation of the API, by its operationId, is for
@@ -77,8 +86,8 @@ type Options struct {
 	// ReadOnly leaves out every tool that changes something, pings
 	// included.
 	ReadOnly bool
-	// Only keeps the tools of these areas (see Tools.ParseAreas), and whoami.
-	// Empty for all.
+	// Only keeps the tools of these areas (see Tools.Areas), and whoami. Empty
+	// for all.
 	Only []string
 }
 
@@ -127,7 +136,12 @@ func (t *Tools) Server(o Options) (*mcp.Server, error) {
 	if o.Key == nil && o.Transport == nil {
 		return nil, errors.New("mcpserver: give a Key, or a Transport that knows the caller")
 	}
-	b := &builder{o: o, areas: o.Only, filled: map[string]bool{}, client: newClient(o)}
+	for _, a := range o.Only {
+		if err := t.known(a); err != nil {
+			return nil, fmt.Errorf("mcpserver: %w", err)
+		}
+	}
+	b := &builder{o: o, areas: o.Only, filled: map[string]bool{}, added: map[string]bool{}, client: newClient(o)}
 	if len(b.areas) == 0 {
 		b.areas = t.Areas()
 	}
@@ -145,14 +159,20 @@ func (t *Tools) Server(o Options) (*mcp.Server, error) {
 	instructions := aboutDownbeat
 	if slices.Contains(areas, checksArea) {
 		instructions += aboutChecks
-		if b.allowed(calls("report_run")) {
+		if b.added["report_run"] {
 			instructions += aboutReporting
 		}
 		instructions += aboutSecrets
 	}
 	instructions += aboutOthers + strings.Join(areas, ", ") + "."
-	s := mcp.NewServer(&mcp.Implementation{Name: "downbeat", Title: "Downbeat", Version: o.Version},
-		&mcp.ServerOptions{Instructions: instructions})
+	so := &mcp.ServerOptions{Instructions: instructions}
+	if o.Shared {
+		// The library's default promises to tell of changes to the tools, and
+		// to send logs, which this server never does.
+		so.Capabilities = &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
+		so.SetCacheable = func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) { c.CacheScope = "private" }
+	}
+	s := mcp.NewServer(&mcp.Implementation{Name: "downbeat", Title: "Downbeat", Version: o.Version}, so)
 	s.AddReceivingMiddleware(o.catch)
 	for _, addTo := range b.tools {
 		addTo(s)
@@ -164,15 +184,19 @@ func (t *Tools) Server(o Options) (*mcp.Server, error) {
 // end the process.
 func (o Options) catch(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (res mcp.Result, err error) {
+		done := false
 		defer func() {
 			value := recover()
-			if value == nil {
+			if done { // not value == nil: GODEBUG can make that a panic too
 				return
 			}
+			stack := debug.Stack()
 			where := method
 			broken := errors.New("something went wrong inside Downbeat. If this was to change something, check whether it did before you try again")
 			if call, ok := req.(*mcp.CallToolRequest); ok {
-				where = call.Params.Name
+				if call != nil && call.Params != nil {
+					where = call.Params.Name
+				}
 				failed := &mcp.CallToolResult{}
 				failed.SetError(broken)
 				res, err = failed, nil
@@ -180,10 +204,13 @@ func (o Options) catch(next mcp.MethodHandler) mcp.MethodHandler {
 				res, err = nil, broken
 			}
 			if o.Panicked != nil {
-				o.Panicked(ctx, where, value, debug.Stack())
+				defer func() { _ = recover() }()
+				o.Panicked(ctx, where, value, stack)
 			}
 		}()
-		return next(ctx, method, req)
+		res, err = next(ctx, method, req)
+		done = true
+		return res, err
 	}
 }
 
@@ -192,6 +219,7 @@ type builder struct {
 	o      Options
 	areas  []string        // those asked for
 	filled map[string]bool // those with a tool
+	added  map[string]bool // the tools by name
 	tools  []func(*mcp.Server)
 	client client // without a key
 }
@@ -209,6 +237,9 @@ type client struct {
 func newClient(o Options) client {
 	c := client{*api.New(o.BaseURL, "", o.UserAgent), api.NewPinger(o.UserAgent)}
 	c.HTTP.Transport, c.pinger.HTTP.Transport = o.Transport, o.Transport
+	// Another address must not get the key, nor the same request a second time.
+	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	c.HTTP.CheckRedirect, c.pinger.HTTP.CheckRedirect = stay, stay
 	c.NoKey = o.Key == nil
 	if o.Once {
 		c.pinger.Attempts = 1
@@ -223,14 +254,14 @@ func add[In, Out any](b *builder, area string, operations []string, t *mcp.Tool,
 	if area != "" && !slices.Contains(b.areas, area) || b.o.ReadOnly && !t.Annotations.ReadOnlyHint || !b.allowed(operations) {
 		return
 	}
-	b.filled[area] = true
+	b.filled[area], b.added[t.Name] = true, true
 	handler := func(ctx context.Context, req *mcp.CallToolRequest, in In) (_ *mcp.CallToolResult, out Out, err error) {
 		cl := b.client
 		if b.o.Key != nil {
 			if cl.APIKey, err = b.o.Key(ctx, req); err != nil {
 				return nil, out, err
 			}
-			if cl.APIKey == "" {
+			if strings.TrimSpace(cl.APIKey) == "" {
 				return nil, out, errors.New("this call came without an API key")
 			}
 		}

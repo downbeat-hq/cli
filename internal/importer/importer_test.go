@@ -259,6 +259,7 @@ func TestNoKey(t *testing.T) {
 	d := &transport{}
 	for want, key := range map[string]func(context.Context, *mcp.CallToolRequest) (string, error){
 		"without an API key": func(context.Context, *mcp.CallToolRequest) (string, error) { return "", nil },
+		"came without":       func(context.Context, *mcp.CallToolRequest) (string, error) { return " \t ", nil },
 		"sign in again": func(context.Context, *mcp.CallToolRequest) (string, error) {
 			return "dbk_1", errors.New("sign in again")
 		},
@@ -387,6 +388,7 @@ func TestAllowed(t *testing.T) {
 		"no name to read": {[]string{"getMe", "deleteChannel", "pauseCheck"}, "whoami", "", false},
 		"no way to find":  {[]string{"getMe", "listPings", "getPing", "listChecks"}, "list_checks whoami", "checks", false},
 		"a deleter":       {[]string{"getMe", "deleteChannel", "getChannel"}, "delete_channel get_channel whoami", "channels", false},
+		"no listPings":    {[]string{"getMe", "listChecks", "getCheck", "getPing", "listEvents"}, "get_check list_checks list_events whoami", "checks", false},
 		"nothing":         {nil, "", "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -426,6 +428,7 @@ func TestPanic(t *testing.T) {
 		{"in the second request", "delete_channel", "DELETE", "/api/v1/channels/12", http.ErrAbortHandler},
 		{"in a ping", "report_run", "POST", "/ping/dbk_1", "secret of the server"},
 		{"in Key", "whoami", "", "", "secret of the server"},
+		{"and the hook panics", "whoami", "GET", "/api/v1/me", "secret of the server"},
 		{"without a hook", "whoami", "GET", "/api/v1/me", "secret of the server"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -447,6 +450,9 @@ func TestPanic(t *testing.T) {
 					heard = append(heard, where)
 					if value != c.value || callerOf(ctx) != "dbk_1" || !strings.Contains(string(stack), "importer_test.go") {
 						t.Errorf("%v in %q at %s", value, callerOf(ctx), stack)
+					}
+					if c.name == "and the hook panics" {
+						panic("the hook")
 					}
 				}
 			}
@@ -477,27 +483,61 @@ func TestSurface(t *testing.T) {
 		if strings.HasSuffix(file, "_test.go") {
 			continue
 		}
-		f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
-		if err != nil {
-			t.Fatal(err)
+		if got := internalTypes(t, file, nil); len(got) > 0 {
+			t.Errorf("%s exports %v", file, got)
 		}
-		internal := map[string]bool{}
-		for _, i := range f.Imports {
-			if p := strings.Trim(i.Path.Value, `"`); strings.Contains(p, "/internal/") {
-				internal[path.Base(p)] = true
-			}
-		}
-		ast.FileExports(f)
-		ast.Inspect(f, func(n ast.Node) bool {
-			if s, ok := n.(*ast.SelectorExpr); ok {
-				if x, ok := s.X.(*ast.Ident); ok && internal[x.Name] {
-					t.Errorf("%s: %s.%s is in what the package exports", file, x.Name, s.Sel.Name)
-				}
-			}
-			_, body := n.(*ast.BlockStmt)
-			return !body
-		})
 	}
+	// The test itself sees what it should.
+	for imports, want := range map[string][]string{
+		`"example.com/internal/api"`:       {"api.Client"},
+		`other "example.com/internal/api"`: {"other.Client"},
+		`. "example.com/internal/api"`:     {"a dot import of example.com/internal/api"},
+		`api "example.com/api"`:            nil,
+	} {
+		name := "api"
+		if strings.HasPrefix(imports, "other") {
+			name = "other"
+		}
+		src := "package p\nimport " + imports + "\ntype O struct { C *" + name + ".Client; c " + name + ".Hidden }\nfunc F() { " + name + ".Inside() }"
+		if got := internalTypes(t, "p.go", src); !slices.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", imports, got, want)
+		}
+	}
+}
+
+// internalTypes lists what a file exports of internal packages.
+func internalTypes(t *testing.T, file string, src any) (out []string) {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), file, src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	internal := map[string]bool{}
+	for _, i := range f.Imports {
+		p := strings.Trim(i.Path.Value, `"`)
+		if !strings.Contains(p, "/internal/") {
+			continue
+		}
+		name := path.Base(p)
+		if i.Name != nil {
+			name = i.Name.Name
+		}
+		if name == "." {
+			out = append(out, "a dot import of "+p)
+		}
+		internal[name] = true
+	}
+	ast.FileExports(f)
+	ast.Inspect(f, func(n ast.Node) bool {
+		if s, ok := n.(*ast.SelectorExpr); ok {
+			if x, ok := s.X.(*ast.Ident); ok && internal[x.Name] {
+				out = append(out, x.Name+"."+s.Sel.Name)
+			}
+		}
+		_, body := n.(*ast.BlockStmt)
+		return !body
+	})
+	return out
 }
 
 // The importer can hold its own description against the tools.
@@ -541,4 +581,104 @@ func TestServersAtOnce(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// A redirect is an error, not another request.
+func TestRedirects(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		for _, c := range []struct {
+			tool, redirected string
+			args             map[string]any
+			requests         int
+		}{
+			{"whoami", "/api/v1/me", nil, 1},
+			{"create_channel", "/api/v1/channels", map[string]any{"name": "x"}, 1},
+			{"delete_channel", "/api/v1/channels/12", map[string]any{"id": 12, "confirm_name": "x"}, 1},
+			{"report_run", "/ping/x", map[string]any{"check": "job", "event": "success"}, 2},
+		} {
+			d := &transport{answer: func(r *http.Request) *httptest.ResponseRecorder {
+				w := httptest.NewRecorder()
+				if r.URL.Path == c.redirected {
+					http.Redirect(w, r, "http://sub.app.downbeat.sh"+r.URL.Path+"/", status)
+				} else {
+					fmt.Fprint(w, `{"checks": [{"name": "job", "ping_url": "https://ping.example.com/ping/x"}]}`)
+				}
+				return w
+			}}
+			cs := connect(t, serve(t, mcpserver.Options{Key: fromContext, Transport: d}, true), "dbk_1")
+			text, bad := call(cs, c.tool, c.args)
+			if !bad || !strings.Contains(text, "this address redirects") || !strings.Contains(text, fmt.Sprint(status)) {
+				t.Errorf("%s, %d: %s", c.tool, status, text)
+			}
+			if r := d.requests(); len(r) != c.requests {
+				t.Errorf("%s, %d: sent %d requests, the last to %s", c.tool, status, len(r), r[len(r)-1].URL)
+			}
+		}
+	}
+}
+
+func TestUnknownArea(t *testing.T) {
+	tools, err := mcpserver.Load([]byte(description))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, only := range [][]string{{"chanels"}, {"checks", ""}, {"Checks"}} {
+		if _, err := tools.Server(mcpserver.Options{Key: fromContext, Only: only}); err == nil || !strings.Contains(err.Error(), "use one or more of checks, channels") {
+			t.Errorf("%q: %v", only, err)
+		}
+	}
+}
+
+// What a client gets over HTTP from a shared server, by both kinds of protocol,
+// and that the other kind of server is as the SDK makes it.
+func TestShared(t *testing.T) {
+	post := func(address, method, version, params string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		meta := ""
+		if version == "2026-07-28" {
+			meta = `"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"}, "io.modelcontextprotocol/clientCapabilities": {}}`
+			if params != "" {
+				meta += ", "
+			}
+		}
+		r, _ := http.NewRequestWithContext(ctx, "POST", address, strings.NewReader(`{"jsonrpc": "2.0", "id": 1, "method": "`+method+`", "params": {`+meta+params+`}}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		r.Header.Set("Mcp-Protocol-Version", version)
+		r.Header.Set("Mcp-Method", method)
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return string(b) + " and still open"
+		}
+		return string(b)
+	}
+	for _, shared := range []bool{true, false} {
+		address := serve(t, mcpserver.Options{Key: fromContext, Shared: shared}, true)
+		old := post(address, "initialize", "2025-06-18", `"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}`)
+		now := post(address, "server/discover", "2026-07-28", "")
+		for _, got := range []string{old, now} {
+			if !strings.Contains(got, `"tools":{`) || strings.Contains(got, `"listChanged":true`) == shared {
+				t.Errorf("shared %v: %s", shared, got)
+			}
+		}
+		for _, got := range []string{now, post(address, "tools/list", "2026-07-28", "")} {
+			if strings.Contains(got, `"cacheScope":"private"`) != shared || strings.Contains(got, `"cacheScope":"public"`) == shared {
+				t.Errorf("shared %v: %s", shared, got)
+			}
+		}
+		if !shared {
+			continue // this one would hold on
+		}
+		got := post(address, "subscriptions/listen", "2026-07-28", `"notifications": {"toolsListChanged": true}`)
+		if strings.Contains(got, "still open") || !strings.Contains(got, `"result"`) {
+			t.Errorf("subscriptions/listen: %s", got)
+		}
+	}
 }

@@ -133,9 +133,14 @@ func (t *Tools) byHand() (map[string]*mcp.Tool, error) {
 func (d *description) takes(op *operation) (object, error) {
 	given := object{}
 	for _, p := range op.Parameters {
-		if p.In != "path" {
-			given[p.Name] = p.Schema
+		if p.In == "path" {
+			continue
 		}
+		s, err := d.schema(p.Schema)
+		if err != nil {
+			return nil, err
+		}
+		given[p.Name] = s
 	}
 	if op.RequestBody != nil {
 		body, err := d.schema(op.RequestBody.Content["application/json"].Schema)
