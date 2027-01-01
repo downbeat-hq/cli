@@ -174,7 +174,7 @@ Kubernetes agent sends. By area:
 | `people` | `list_members`, `get_member`, `update_member`, `remove_member`, `list_invites`, `create_invite`, `resend_invite`, `cancel_invite` (all but `list_members` and `get_member` need an admin key) |
 | `service-accounts` | `list_service_accounts`, `get_service_account`, `create_service_account`, `update_service_account`, `delete_service_account`, `create_key`, `revoke_key` (admin key) |
 | `billing` | `get_billing`: to read only. A person changes the plan, in the web app |
-| `account` | `whoami`, `list_audit_log` (admin key) |
+| `account` | `whoami`, `update_account`, `list_audit_log` (admin key for the last two) |
 
 `downbeat mcp --only checks,channels` offers only the tools of those areas,
 and `whoami`, so an agent need not carry them all. Maintenance windows and
