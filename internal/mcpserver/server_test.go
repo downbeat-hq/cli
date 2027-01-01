@@ -15,22 +15,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// connect returns a session with the tools for checks.
 func connect(t *testing.T, f *fake.Server, readOnly bool) *mcp.ClientSession {
 	t.Helper()
-	ctx := context.Background()
 	p := api.NewPinger("test")
 	p.Backoff = time.Millisecond
-	s := mcpserver.New(mcpserver.Options{Client: api.New(f.URL, fake.Key, "test"), Pinger: p, Version: "test", ReadOnly: readOnly})
-	st, ct := mcp.NewInMemoryTransports()
-	if _, err := s.Connect(ctx, st, nil); err != nil {
-		t.Fatal(err)
-	}
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cs.Close() })
-	return cs
+	return connectTo(t, mcpserver.New(mcpserver.Options{Client: api.New(f.URL, fake.Key, "test"), Pinger: p, Version: "test",
+		ReadOnly: readOnly, Only: []string{"checks"}}))
 }
 
 // call calls a tool and decodes its structured result into out. It fails

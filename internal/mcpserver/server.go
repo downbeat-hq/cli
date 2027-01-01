@@ -1,12 +1,16 @@
 // Package mcpserver is Downbeat as an MCP server: tools that let an AI
-// agent read and manage checks and report runs, its own long runs
-// included. It speaks MCP over stdin and stdout.
+// agent do what the Downbeat API can do, and report runs, its own long runs
+// included. The tools for checks are written by hand in this file; those for
+// every other operation are made from the API's description (openapi.go). It
+// speaks MCP over stdin and stdout.
 package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,27 +29,70 @@ type Options struct {
 	// ReadOnly leaves out every tool that changes something, pings
 	// included.
 	ReadOnly bool
+	// Only keeps the tools of these areas (see ParseAreas), and whoami. Empty
+	// for all.
+	Only []string
 }
 
-const instructions = `Downbeat watches scheduled jobs (cron, Kubernetes CronJobs, CI, long agent runs). ` +
-	`Each check expects pings on a cron schedule or at an interval and alerts when one is late, missing or reports failure. ` +
-	`A new check is watched at once: it goes down if its first run is not reported by next_deadline. ` +
+const aboutDownbeat = `Downbeat watches scheduled jobs (cron, Kubernetes CronJobs, CI, long agent runs). ` +
+	`Each check expects pings on a cron schedule or at an interval and alerts when one is late, missing or reports failure. `
+
+const aboutChecks = `A new check is watched at once: it goes down if its first run is not reported by next_deadline. ` +
 	`Tools take a check by its name or id. To report a long task of your own, call report_run with event "start" ` +
 	`before it, keep the run_id it returns, and call report_run with "success" or "fail" and that run_id after it. ` +
 	`If start returns heartbeat_seconds, call report_run with "log" and the same run_id more often than that while you work. ` +
-	`Ping URLs are secrets: do not show them to others or write them into public places.`
+	`A check's ping_url and email_address are secrets: do not show them to others or write them into public places. `
+
+const aboutOthers = `Other tools take ids: get them from the list tools, also check_ids and channel_ids. ` +
+	`Ask the user before you delete, remove or revoke anything. ` +
+	`Billing can be read here; only a person can change it, in the web app. The same goes for how people sign in. ` +
+	`Areas of the tools offered: `
 
 // New builds the server with its tools.
 func New(o Options) *mcp.Server {
+	ops, err := described()
+	if err != nil {
+		panic(err) // the description is part of the program, and tested
+	}
+	return newServer(o, ops)
+}
+
+func newServer(o Options, ops []*apiTool) *mcp.Server {
+	areas := o.Only
+	if len(areas) == 0 {
+		areas = areasOf(ops)
+	}
+	instructions := aboutDownbeat
+	if slices.Contains(areas, checksArea) {
+		instructions += aboutChecks
+	}
+	instructions += aboutOthers + strings.Join(areas, ", ") + "."
 	s := mcp.NewServer(&mcp.Implementation{Name: "downbeat", Title: "Downbeat", Version: o.Version},
 		&mcp.ServerOptions{Instructions: instructions})
 	h := &handlers{o: o}
-	t, f := true, false
+	f := false
 	read := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &f}
-
 	mcp.AddTool(s, &mcp.Tool{Name: "whoami", Title: "Who am I",
 		Description: "The Downbeat account and role of the API key this server uses.",
 		Annotations: read}, h.whoami)
+	if slices.Contains(areas, checksArea) {
+		addCheckTools(s, h, read)
+	}
+	for _, t := range ops {
+		if slices.Contains(areas, t.area) && (t.tool.Annotations.ReadOnlyHint || !o.ReadOnly) {
+			mcp.AddTool(s, t.tool, func(ctx context.Context, _ *mcp.CallToolRequest, in map[string]json.RawMessage) (*mcp.CallToolResult, any, error) {
+				out, err := t.call(ctx, o.Client, in)
+				return nil, out, err
+			})
+		}
+	}
+	return s
+}
+
+// addCheckTools adds the tools written by hand, except whoami. Each stands in
+// for the operations that leftOut names it for.
+func addCheckTools(s *mcp.Server, h *handlers, read *mcp.ToolAnnotations) {
+	t, f := true, false
 	mcp.AddTool(s, &mcp.Tool{Name: "list_checks", Title: "List checks",
 		Description: "All checks of the account with status (new, up, running, down, paused), schedule and last ping. " +
 			"new: waiting for a run that is not overdue. down: until a run succeeds, so also while the next run is in progress (run_started_at is set then). Optionally filter by status or by text in the name.",
@@ -63,17 +110,17 @@ func New(o Options) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "list_events", Title: "List a check's events",
 		Description: "Recent times a check went down or came back up, newest first. Reasons: missed (no run by the deadline), failed, runtime (a run took too long), stalled (no heartbeat), assertion (detail says which rule), " +
 			"recovered (a success, or a pause while down: see detail), maintenance (still down when no maintenance window covers it any more), " +
-			"flapping (alerts stop after 20 events in an hour; this one follows if the check is still down when it is under that again). New reasons can be added. muted: no alert was sent for this event.",
+			"flapping (alerts stop after 20 events in an hour; this one follows if the check is still down when it is under that again). New reasons can be added. muted: no alert was sent for this event; otherwise alerts says how it went for each address and channel.",
 		Annotations: read}, h.listEvents)
-	if o.ReadOnly {
-		return s
+	if h.o.ReadOnly {
+		return
 	}
 
 	mcp.AddTool(s, &mcp.Tool{Name: "create_check", Title: "Create a check",
 		Description: "Make a check. Give cron (with time_zone) or interval_seconds. The check is watched at once: it goes down and alerts if no run is reported by next_deadline, the first expected run plus the grace period.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, OpenWorldHint: &f}}, h.createCheck)
 	mcp.AddTool(s, &mcp.Tool{Name: "update_check", Title: "Change a check",
-		Description: "Change only the fields given. Giving cron makes it a cron check, interval_seconds an interval check. alert_emails and channel_ids replace the lists.",
+		Description: "Change only the fields given. Giving cron makes it a cron check, interval_seconds an interval check. alert_emails, channel_ids, assertions and email_keywords replace what is there.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}}, h.updateCheck)
 	mcp.AddTool(s, &mcp.Tool{Name: "pause_check", Title: "Pause a check",
 		Description: "Stop expecting pings and alerting for a check, e.g. during maintenance. Pings are still stored. Pausing a check that is down ends the outage, without an alert.",
@@ -89,7 +136,6 @@ func New(o Options) *mcp.Server {
 			"The run time is measured from the last start: overlapping runs of one check are not kept apart. " +
 			"A fail or non-zero exit code takes the check down and alerts its channels at once.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &f, OpenWorldHint: &f}}, h.reportRun)
-	return s
 }
 
 type handlers struct{ o Options }
@@ -153,30 +199,32 @@ type eventsOut struct {
 }
 
 type createIn struct {
-	Name              string          `json:"name" jsonschema:"what the job is, 1 to 200 characters"`
-	Cron              string          `json:"cron,omitempty" jsonschema:"cron expression (five fields or a macro such as @daily); give this or interval_seconds"`
-	IntervalSeconds   int64           `json:"interval_seconds,omitempty" jsonschema:"expected seconds between pings; give this or cron"`
-	TimeZone          string          `json:"time_zone,omitempty" jsonschema:"IANA time zone for cron, default UTC"`
-	GraceSeconds      *int64          `json:"grace_seconds,omitempty" jsonschema:"how many seconds a ping may be late before the check goes down, default 300"`
-	MaxRuntimeSeconds int64           `json:"max_runtime_seconds,omitempty" jsonschema:"longest a run may take after its start ping; 0 for no limit"`
-	HeartbeatSeconds  int64           `json:"heartbeat_seconds,omitempty" jsonschema:"during a run, longest time without any ping (log pings count) before the check goes down as stalled; 30 to 86400, 0 for off"`
-	Assertions        []api.Assertion `json:"assertions,omitempty" jsonschema:"rules on values the job reports with its success (report_run metrics), at most 10; a success that breaks one counts as a failure"`
-	AlertEmails       []string        `json:"alert_emails,omitempty" jsonschema:"addresses that get alerts"`
-	ChannelIDs        []int64         `json:"channel_ids,omitempty" jsonschema:"ids of Slack, Telegram and webhook channels to alert"`
+	Name              string             `json:"name" jsonschema:"what the job is, 1 to 200 characters"`
+	Cron              string             `json:"cron,omitempty" jsonschema:"cron expression (five fields or a macro such as @daily); give this or interval_seconds"`
+	IntervalSeconds   int64              `json:"interval_seconds,omitempty" jsonschema:"expected seconds between pings; give this or cron"`
+	TimeZone          string             `json:"time_zone,omitempty" jsonschema:"IANA time zone for cron, default UTC"`
+	GraceSeconds      *int64             `json:"grace_seconds,omitempty" jsonschema:"how many seconds a ping may be late before the check goes down, default 300"`
+	MaxRuntimeSeconds int64              `json:"max_runtime_seconds,omitempty" jsonschema:"longest a run may take after its start ping; 0 for no limit"`
+	HeartbeatSeconds  int64              `json:"heartbeat_seconds,omitempty" jsonschema:"during a run, longest time without any ping (log pings count) before the check goes down as stalled; 30 to 86400, 0 for off"`
+	Assertions        []api.Assertion    `json:"assertions,omitempty" jsonschema:"rules on values the job reports with its success (report_run metrics), at most 10; a success that breaks one counts as a failure"`
+	AlertEmails       []string           `json:"alert_emails,omitempty" jsonschema:"addresses that get alerts"`
+	ChannelIDs        []int64            `json:"channel_ids,omitempty" jsonschema:"ids of Slack, Telegram, ntfy, Pushover and webhook channels to alert, from list_channels"`
+	EmailKeywords     *api.EmailKeywords `json:"email_keywords,omitempty" jsonschema:"for jobs that report by email (to the check's email_address): words in the subject that say what it reports"`
 }
 
 type updateIn struct {
-	Check             string           `json:"check" jsonschema:"the check's name (exact) or id"`
-	Name              *string          `json:"name,omitempty" jsonschema:"new name"`
-	Cron              *string          `json:"cron,omitempty" jsonschema:"new cron expression; makes it a cron check"`
-	IntervalSeconds   *int64           `json:"interval_seconds,omitempty" jsonschema:"new interval in seconds; makes it an interval check"`
-	TimeZone          *string          `json:"time_zone,omitempty" jsonschema:"new IANA time zone"`
-	GraceSeconds      *int64           `json:"grace_seconds,omitempty" jsonschema:"new grace period in seconds"`
-	MaxRuntimeSeconds *int64           `json:"max_runtime_seconds,omitempty" jsonschema:"new maximum run time in seconds; 0 removes the limit"`
-	HeartbeatSeconds  *int64           `json:"heartbeat_seconds,omitempty" jsonschema:"new heartbeat in seconds (30 to 86400); 0 turns it off"`
-	Assertions        *[]api.Assertion `json:"assertions,omitempty" jsonschema:"replaces the rules on reported values; empty for none"`
-	AlertEmails       *[]string        `json:"alert_emails,omitempty" jsonschema:"replaces the addresses that get alerts; empty for none"`
-	ChannelIDs        *[]int64         `json:"channel_ids,omitempty" jsonschema:"replaces the alert channels, by id; empty for none"`
+	Check             string             `json:"check" jsonschema:"the check's name (exact) or id"`
+	Name              *string            `json:"name,omitempty" jsonschema:"new name"`
+	Cron              *string            `json:"cron,omitempty" jsonschema:"new cron expression; makes it a cron check"`
+	IntervalSeconds   *int64             `json:"interval_seconds,omitempty" jsonschema:"new interval in seconds; makes it an interval check"`
+	TimeZone          *string            `json:"time_zone,omitempty" jsonschema:"new IANA time zone"`
+	GraceSeconds      *int64             `json:"grace_seconds,omitempty" jsonschema:"new grace period in seconds"`
+	MaxRuntimeSeconds *int64             `json:"max_runtime_seconds,omitempty" jsonschema:"new maximum run time in seconds; 0 removes the limit"`
+	HeartbeatSeconds  *int64             `json:"heartbeat_seconds,omitempty" jsonschema:"new heartbeat in seconds (30 to 86400); 0 turns it off"`
+	Assertions        *[]api.Assertion   `json:"assertions,omitempty" jsonschema:"replaces the rules on reported values; empty for none"`
+	AlertEmails       *[]string          `json:"alert_emails,omitempty" jsonschema:"replaces the addresses that get alerts; empty for none"`
+	ChannelIDs        *[]int64           `json:"channel_ids,omitempty" jsonschema:"replaces the Slack, Telegram, ntfy, Pushover and webhook channels to alert, by id from list_channels; empty for none"`
+	EmailKeywords     *api.EmailKeywords `json:"email_keywords,omitempty" jsonschema:"replaces the words in the subject of an email to the check's email_address that say what it reports"`
 }
 
 type deleteIn struct {
@@ -320,7 +368,7 @@ func (h *handlers) createCheck(ctx context.Context, _ *mcp.CallToolRequest, in c
 		Name: in.Name, Cron: in.Cron, IntervalSeconds: in.IntervalSeconds, TimeZone: in.TimeZone,
 		GraceSeconds: in.GraceSeconds, MaxRuntimeSeconds: in.MaxRuntimeSeconds,
 		HeartbeatSeconds: in.HeartbeatSeconds, Assertions: in.Assertions,
-		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs,
+		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs, EmailKeywords: in.EmailKeywords,
 	})
 	if err != nil {
 		return nil, checkOut{}, err
@@ -333,7 +381,7 @@ func (h *handlers) updateCheck(ctx context.Context, _ *mcp.CallToolRequest, in u
 		Name: in.Name, Cron: in.Cron, IntervalSeconds: in.IntervalSeconds, TimeZone: in.TimeZone,
 		GraceSeconds: in.GraceSeconds, MaxRuntimeSeconds: in.MaxRuntimeSeconds,
 		HeartbeatSeconds: in.HeartbeatSeconds, Assertions: in.Assertions,
-		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs,
+		AlertEmails: in.AlertEmails, ChannelIDs: in.ChannelIDs, EmailKeywords: in.EmailKeywords,
 	}
 	if p == (api.CheckPatch{}) {
 		return nil, checkOut{}, errors.New("nothing to change: give at least one field besides check")

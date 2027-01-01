@@ -7,8 +7,8 @@ scheduled jobs. One binary that:
   code, run time and the tail of its output;
 - **manages checks** through the Downbeat API (`downbeat checks ...`);
 - **serves Downbeat to AI agents** over the Model Context Protocol
-  (`downbeat mcp`), so an agent can look after checks and report its own
-  long runs.
+  (`downbeat mcp`), so an agent can do what the API can do, and report its
+  own long runs.
 
 ## Install
 
@@ -156,11 +156,39 @@ or in a JSON MCP configuration:
 }
 ```
 
-Tools:
+**Give an agent an editor key.** It can then look after checks, channels,
+maintenance windows and status pages. An admin key also lets it invite
+people, change their roles and make API keys, so use one only on purpose.
+
+There is a tool for everything the
+[API](https://app.downbeat.sh/docs/api) offers, except the sync that only the
+Kubernetes agent sends. By area:
+
+| Area | Tools |
+| --- | --- |
+| `checks` | the tools in the next table |
+| `channels` | `list_channels`, `get_channel`, `create_channel`, `update_channel`, `delete_channel` |
+| `maintenance` | `list_maintenance_windows`, `get_maintenance_window`, `create_maintenance_window`, `update_maintenance_window`, `end_maintenance_window`, `delete_maintenance_window` |
+| `status-pages` | `list_status_pages`, `get_status_page`, `create_status_page`, `update_status_page`, `delete_status_page` |
+| `kubernetes` | `list_clusters`, `get_cluster`, `delete_cluster` |
+| `people` | `list_members`, `update_member`, `remove_member`, `list_invites`, `create_invite`, `cancel_invite` (all but `list_members` need an admin key) |
+| `service-accounts` | `list_service_accounts`, `get_service_account`, `create_service_account`, `update_service_account`, `delete_service_account`, `create_key`, `revoke_key` (admin key) |
+| `billing` | `get_billing`: to read only. A person changes the plan, in the web app |
+| `account` | `whoami`, `list_audit_log` (admin key) |
+
+`downbeat mcp --only checks,channels` offers only the tools of those areas,
+and `whoami`, so an agent need not carry them all. Maintenance windows and
+status pages take check ids, so offer `checks` with them.
+
+A tool that deletes, removes or revokes needs `confirm_name`, the exact name,
+title or email of what goes, and tells the agent to ask you first. The secret
+of a new API key or webhook channel is in the answer that makes it, and never
+again.
+
+The tools for checks:
 
 | Tool | Does |
 | --- | --- |
-| `whoami` | the key's account and role |
 | `list_checks` | checks with status, filter by status or name; down checks first |
 | `get_check` | one check in full |
 | `list_pings`, `list_events` | a check's recent pings, and when it went down or up |
@@ -175,8 +203,8 @@ call `report_run` with `start` before the work and with `success` or `fail`
 after it, and Downbeat alerts you if the agent fails or never finishes, or
 if no run comes within the interval and grace period.
 
-`downbeat mcp --read-only` offers only the tools that read. A viewer key
-does the same on the server side.
+`downbeat mcp --read-only` offers only the tools that read, and goes with
+`--only`. With a viewer key, Downbeat itself refuses every change.
 
 ## Build from source
 
