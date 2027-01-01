@@ -510,3 +510,35 @@ func TestMissing(t *testing.T) {
 		t.Errorf("%v, %v", got, err)
 	}
 }
+
+// One set of tools makes the servers for all roles, also at the same time.
+func TestServersAtOnce(t *testing.T) {
+	tools, err := mcpserver.Load([]byte(description))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			s, err := tools.Server(mcpserver.Options{Key: fromContext, ReadOnly: i%2 == 0, Only: []string{"channels"}})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			srv := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true}))
+			defer srv.Close()
+			cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(t.Context(),
+				&mcp.StreamableClientTransport{Endpoint: srv.URL, DisableStandaloneSSE: true}, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer cs.Close()
+			res, err := cs.ListTools(t.Context(), nil)
+			if want := 5 - 2*((i+1)%2); err != nil || len(res.Tools) != want {
+				t.Errorf("server %d: %v, %v, want %d tools", i, res, err, want)
+			}
+		})
+	}
+	wg.Wait()
+}
