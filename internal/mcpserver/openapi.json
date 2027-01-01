@@ -26,7 +26,7 @@
     },
     {
       "name": "Alert channels",
-      "description": "Besides each check's email addresses, alerts go to the account's Slack, Telegram, ntfy, Pushover and webhook channels that the check lists in channel_ids. Webhooks get a JSON POST signed with Downbeat-Signature: t=<unix time>,v1=<hex HMAC-SHA256 of \"<t>.<body>\"> using the channel's signing secret, and Downbeat-Event, the event id, to tell retries apart. New values of reason and new fields can be added, so accept ones you do not know. The JSON has event_id, kind (down or up), reason, summary, at, check_id, check_name, check_url, schedule, time_zone and last_ping_at. When a run that reported an exit code other than 0 took the check down, it also has exit_code. With include_run_details on, a down that a run caused also has run_url, if the job gave one, and output: the end of what the job sent with the failure, at most 10 lines and 1,000 characters, with output_truncated: true when there was more. Output is text from the job, so escape it before you show it.\n\nAn alert about a Kubernetes agent has reason agent_silent (kind down) or agent_back (kind up) and is about no check, so it has none of the check fields. It has event_id, kind, reason, summary, at, agent_id, cluster_id, cluster_name, cluster_url, namespaces (empty for all, at most the first 100) and last_report_at, the agent's last report before the silence."
+      "description": "Besides each check's email addresses, alerts go to the account's Slack, Telegram, ntfy, Pushover and webhook channels that the check lists in channel_ids. Email addresses are not channels here: a check lists them in alert_emails, and List alert email addresses shows those in use. Webhooks get a JSON POST signed with Downbeat-Signature: t=<unix time>,v1=<hex HMAC-SHA256 of \"<t>.<body>\"> using the channel's signing secret, and Downbeat-Event, the event id, to tell retries apart. New values of reason and new fields can be added, so accept ones you do not know. The JSON has event_id, kind (down or up), reason, summary, at, check_id, check_name, check_url, schedule, time_zone and last_ping_at. When a run that reported an exit code other than 0 took the check down, it also has exit_code. With include_run_details on, a down that a run caused also has run_url, if the job gave one, and output: the end of what the job sent with the failure, at most 10 lines and 1,000 characters, with output_truncated: true when there was more. Output is text from the job, so escape it before you show it.\n\nAn alert about a Kubernetes agent has reason agent_silent (kind down) or agent_back (kind up) and is about no check, so it has none of the check fields. It has event_id, kind, reason, summary, at, agent_id, cluster_id, cluster_name, cluster_url, namespaces (empty for all, at most the first 100) and last_report_at, the agent's last report before the silence."
     },
     {
       "name": "Maintenance windows",
@@ -2108,6 +2108,189 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/alert-emails": {
+      "get": {
+        "operationId": "listAlertEmails",
+        "summary": "List alert email addresses",
+        "tags": [
+          "Alert channels"
+        ],
+        "description": "The email addresses that checks alert. An address is added and removed only in the alert_emails of checks: it appears here once a check uses it, and goes when none does. One with include_run_details on stays, because it would have that again as soon as a check uses it.\n\nNeeds role: viewer.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertEmailList"
+                },
+                "example": {
+                  "alert_emails": [
+                    {
+                      "id": 7,
+                      "email": "ops@example.com",
+                      "confirmed": true,
+                      "checks": 3,
+                      "include_run_details": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/alert-emails/{id}": {
+      "patch": {
+        "operationId": "updateAlertEmail",
+        "summary": "Change an alert email address",
+        "tags": [
+          "Alert channels"
+        ],
+        "description": "Switches the run link and output in alerts to this address, for every check that alerts it. A field that you leave out stays as it is. To alert another address, change the alert_emails of the checks.\n\nNeeds role: editor.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The address's id, from List alert email addresses.",
+            "schema": {
+              "type": "integer"
+            },
+            "example": "7"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertEmailPatch"
+              },
+              "example": {
+                "include_run_details": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertEmail"
+                },
+                "example": {
+                  "id": 7,
+                  "email": "ops@example.com",
+                  "confirmed": true,
+                  "checks": 3,
+                  "include_run_details": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request body or a parameter is malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found in this account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
                 }
               }
             }
@@ -7307,6 +7490,85 @@
           "code",
           "expires_at"
         ],
+        "additionalProperties": false
+      },
+      "AlertEmailList": {
+        "type": "object",
+        "properties": {
+          "alert_emails": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertEmail"
+            },
+            "description": "By address."
+          }
+        },
+        "required": [
+          "alert_emails"
+        ],
+        "additionalProperties": false
+      },
+      "AlertEmail": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The address's id, for Change an alert email address. It is not a channel id.",
+            "examples": [
+              7
+            ]
+          },
+          "email": {
+            "type": "string",
+            "description": "The address, as in a check's alert_emails.",
+            "examples": [
+              "ops@example.com"
+            ]
+          },
+          "confirmed": {
+            "type": "boolean",
+            "description": "Whether the address is confirmed. It gets no alerts before that.",
+            "examples": [
+              true
+            ]
+          },
+          "checks": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many checks alert this address.",
+            "examples": [
+              3
+            ]
+          },
+          "include_run_details": {
+            "type": "boolean",
+            "description": "Whether alerts to this address also carry the link to the run and the end of its output (at most 10 lines and 1,000 characters). Whoever reads the alerts sees that text.",
+            "examples": [
+              false
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "confirmed",
+          "checks",
+          "include_run_details"
+        ],
+        "additionalProperties": false
+      },
+      "AlertEmailPatch": {
+        "type": "object",
+        "properties": {
+          "include_run_details": {
+            "type": "boolean",
+            "description": "Whether alerts to this address also carry the link to the run and the end of its output (at most 10 lines and 1,000 characters). Whoever reads the alerts then sees that text.",
+            "examples": [
+              true
+            ]
+          }
+        },
         "additionalProperties": false
       },
       "WindowList": {
