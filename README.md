@@ -167,11 +167,11 @@ Kubernetes agent sends. By area:
 | Area | Tools |
 | --- | --- |
 | `checks` | the tools in the next table |
-| `channels` | `list_channels`, `get_channel`, `create_channel`, `update_channel`, `delete_channel` |
+| `channels` | `list_channels`, `get_channel`, `create_channel`, `update_channel`, `delete_channel`, `test_channel`, `connect_telegram` |
 | `maintenance` | `list_maintenance_windows`, `get_maintenance_window`, `create_maintenance_window`, `update_maintenance_window`, `end_maintenance_window`, `delete_maintenance_window` |
 | `status-pages` | `list_status_pages`, `get_status_page`, `create_status_page`, `update_status_page`, `delete_status_page` |
-| `kubernetes` | `list_clusters`, `get_cluster`, `delete_cluster` |
-| `people` | `list_members`, `update_member`, `remove_member`, `list_invites`, `create_invite`, `cancel_invite` (all but `list_members` need an admin key) |
+| `kubernetes` | `list_clusters`, `get_cluster`, `delete_cluster`, `forget_agent` |
+| `people` | `list_members`, `get_member`, `update_member`, `remove_member`, `list_invites`, `create_invite`, `resend_invite`, `cancel_invite` (all but `list_members` and `get_member` need an admin key) |
 | `service-accounts` | `list_service_accounts`, `get_service_account`, `create_service_account`, `update_service_account`, `delete_service_account`, `create_key`, `revoke_key` (admin key) |
 | `billing` | `get_billing`: to read only. A person changes the plan, in the web app |
 | `account` | `whoami`, `list_audit_log` (admin key) |
@@ -195,6 +195,8 @@ The tools for checks:
 | `get_output` | what a run sent: the captured output, to see why it failed |
 | `create_check`, `update_check` | make or change a check |
 | `pause_check`, `resume_check` | stop or start watching a check |
+| `preview_next_runs` | the next runs of a schedule, before a check has it |
+| `send_test_ping` | send a check a test ping: it shows in the list and changes nothing else |
 | `delete_check` | delete a check; the agent must repeat its exact name |
 | `report_run` | ping a check: `start` returns a run id; `success`, `fail` or `exit_code` with that id finishes the run, with optional `metrics`; `log` stores a message and counts as a heartbeat |
 

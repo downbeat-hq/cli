@@ -3,7 +3,7 @@
   "info": {
     "title": "Downbeat API",
     "version": "1",
-    "description": "Monitor scheduled jobs. The API does everything the interface does, with the same roles. Reference: https://app.downbeat.sh/docs/api"
+    "description": "Monitor scheduled jobs. Roles are the same as in the web app. Billing and what is one person's own, such as their password, are changed only in the web app. Reference: https://app.downbeat.sh/docs/api"
   },
   "servers": [
     {
@@ -42,7 +42,7 @@
     },
     {
       "name": "People",
-      "description": "The people who can open the account, each with a role: viewer, editor or admin. New ones are invited by email. An account always keeps an admin. Everything but the list of members needs the admin role."
+      "description": "The people who can open the account, each with a role: viewer, editor or admin. New ones are invited by email. An account always keeps an admin. Everything but reading the members needs the admin role."
     },
     {
       "name": "Service accounts",
@@ -50,7 +50,7 @@
     },
     {
       "name": "Billing",
-      "description": "The account's plan and what it uses. Paid plans are bought on the Billing page (Paddle is the merchant of record); promo codes grant a plan for free. When a plan's check limit goes down, the newest checks over it are paused, never deleted, and resumed when the limit goes up again."
+      "description": "The account's plan and what it uses, to read only. A person changes the plan on the Billing page, signed in: buying (Paddle is the merchant of record), switching, cancelling and promo codes. No API key can. When a plan's check limit goes down, the newest checks over it are paused, never deleted, and resumed when the limit goes up again."
     },
     {
       "name": "Account",
@@ -874,6 +874,210 @@
           },
           "404": {
             "description": "Not found in this account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Understood, but not valid; the error says why",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/checks/{id}/test-ping": {
+      "post": {
+        "operationId": "sendTestPing",
+        "summary": "Send a test ping",
+        "tags": [
+          "Checks"
+        ],
+        "description": "Stores a ping marked as a test, to see that pings arrive: it is the newest in List a check's pings, with test true. It reports no run, so it changes nothing about the check and alerts nobody. A check takes 10 test pings a minute, then the answer is 429.\n\nNeeds role: editor.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The check's id.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "4f1c9e2ab7d34c0e9a51f3b8c2d6e7a0"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body"
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found in this account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not stored, or not available right now; try again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/checks/next-runs": {
+      "get": {
+        "operationId": "previewNextRuns",
+        "summary": "Preview the next runs of a schedule",
+        "tags": [
+          "Checks"
+        ],
+        "description": "When a check with this schedule would expect its next runs, to see before you save it that it means what you think. It changes nothing. A schedule that a check would refuse answers 422 with the reason. An interval counts from now here, and from the last ping in a check.\n\nNeeds role: viewer.",
+        "parameters": [
+          {
+            "name": "cron",
+            "in": "query",
+            "required": false,
+            "description": "Cron expression, as for a new check, at most 200 characters. Give this or interval_seconds.",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "example": "0 3 * * *"
+          },
+          {
+            "name": "interval_seconds",
+            "in": "query",
+            "required": false,
+            "description": "Expected seconds between pings. Give this or cron.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "time_zone",
+            "in": "query",
+            "required": false,
+            "description": "IANA time zone for the cron expression. Default UTC.",
+            "schema": {
+              "type": "string",
+              "maxLength": 100
+            },
+            "example": "Asia/Tbilisi"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NextRuns"
+                },
+                "example": {
+                  "time_zone": "Asia/Tbilisi",
+                  "next_runs": [
+                    "2026-12-15T23:00:00Z"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request body or a parameter is malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
             "content": {
               "application/json": {
                 "schema": {
@@ -1749,6 +1953,168 @@
         }
       }
     },
+    "/api/v1/channels/{id}/test": {
+      "post": {
+        "operationId": "testChannel",
+        "summary": "Send a test alert",
+        "tags": [
+          "Alert channels"
+        ],
+        "description": "Sends a test alert to the channel now, which people there see, and says whether it was delivered. A test that failed is a 200 too, with delivered false and the reason in error, which the channel's last_error also keeps. An account can send 5 test alerts a minute, then the answer is 429.\n\nNeeds role: editor.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The channel's id.",
+            "schema": {
+              "type": "integer"
+            },
+            "example": "12"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelTest"
+                },
+                "example": {
+                  "delivered": false,
+                  "error": "the server answered HTTP 404 (Not Found)"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found in this account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/channels/telegram": {
+      "post": {
+        "operationId": "connectTelegram",
+        "summary": "Connect Telegram",
+        "tags": [
+          "Alert channels"
+        ],
+        "description": "Makes a one-time link that connects a Telegram chat to this account. The link alone connects nothing: a person has to open it in Telegram, in the chat or group that should get the alerts, and press Start, within 30 minutes.\n\nThen the chat is a new channel of kind telegram in List alert channels, and every check alerts it; look there to see that it is done. A chat that was connected before keeps its channel. An account can make 10 links an hour, then the answer is 429. It is 503 while the server has no Telegram bot.\n\nNeeds role: editor.",
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelegramLink"
+                },
+                "example": {
+                  "url": "https://t.me/ExampleBot?start=Q2w8Zr5tLx0VbN4kYc7HmJpA",
+                  "group_url": "https://t.me/ExampleBot?startgroup=Q2w8Zr5tLx0VbN4kYc7HmJpA",
+                  "code": "Q2w8Zr5tLx0VbN4kYc7HmJpA",
+                  "expires_at": "2026-12-15T03:00:12Z"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not stored, or not available right now; try again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/ping/{key}": {
       "post": {
         "operationId": "ping",
@@ -1851,7 +2217,7 @@
             }
           },
           "503": {
-            "description": "Not stored; try again",
+            "description": "Not stored, or not available right now; try again",
             "content": {
               "text/plain": {
                 "schema": {
@@ -1972,7 +2338,7 @@
             }
           },
           "503": {
-            "description": "Not stored; try again",
+            "description": "Not stored, or not available right now; try again",
             "content": {
               "text/plain": {
                 "schema": {
@@ -2093,7 +2459,7 @@
             }
           },
           "503": {
-            "description": "Not stored; try again",
+            "description": "Not stored, or not available right now; try again",
             "content": {
               "text/plain": {
                 "schema": {
@@ -2224,7 +2590,7 @@
             }
           },
           "503": {
-            "description": "Not stored; try again",
+            "description": "Not stored, or not available right now; try again",
             "content": {
               "text/plain": {
                 "schema": {
@@ -2345,7 +2711,7 @@
             }
           },
           "503": {
-            "description": "Not stored; try again",
+            "description": "Not stored, or not available right now; try again",
             "content": {
               "text/plain": {
                 "schema": {
@@ -3151,7 +3517,7 @@
         "tags": [
           "Status pages"
         ],
-        "description": "Needs role: viewer.",
+        "description": "With what the public page shows now, in current: the overall state and the state of each check on it.\n\nNeeds role: viewer.",
         "parameters": [
           {
             "name": "id",
@@ -3170,7 +3536,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StatusPage"
+                  "$ref": "#/components/schemas/StatusPageDetail"
                 },
                 "example": {
                   "id": "sp_2b7e4c91d05f3a68",
@@ -3185,7 +3551,18 @@
                     }
                   ],
                   "created_at": "2026-12-15T03:00:12Z",
-                  "updated_at": "2026-12-15T03:00:12Z"
+                  "updated_at": "2026-12-15T03:00:12Z",
+                  "current": {
+                    "state": "down",
+                    "checks": [
+                      {
+                        "check_id": "4f1c9e2ab7d34c0e9a51f3b8c2d6e7a0",
+                        "name": "Invoices",
+                        "state": "down",
+                        "running": false
+                      }
+                    ]
+                  }
                 }
               }
             }
@@ -3866,6 +4243,101 @@
           },
           "404": {
             "description": "Not found in this account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{id}/agents/{agent}": {
+      "delete": {
+        "operationId": "forgetAgent",
+        "summary": "Forget a silent agent",
+        "tags": [
+          "Kubernetes"
+        ],
+        "description": "For an agent that is gone for good: Downbeat sends no more alerts about it. Its checks stay, with their history. No run is reported to them any more, so they go down and alert when the next one is due: pause or delete them if their jobs are gone too. Only an agent with state silent can be forgotten; for any other the answer is 422. One that reports again comes back by itself.\n\nNeeds role: editor.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The cluster's id.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "cl_7d2e9a41c3b85f60"
+          },
+          {
+            "name": "agent",
+            "in": "path",
+            "required": true,
+            "description": "The agent's id, from Get a cluster.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "ag_91b0c7e24d5f3a68"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body"
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found in this account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Understood, but not valid; the error says why",
             "content": {
               "application/json": {
                 "schema": {
@@ -4914,6 +5386,92 @@
       }
     },
     "/api/v1/members/{id}": {
+      "get": {
+        "operationId": "getMember",
+        "summary": "Get a member",
+        "tags": [
+          "People"
+        ],
+        "description": "Needs role: viewer.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The member's id.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "mem_6b1f0c93d2e84a57"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Member"
+                },
+                "example": {
+                  "id": "mem_6b1f0c93d2e84a57",
+                  "email": "sam@example.com",
+                  "role": "editor",
+                  "joined_at": "2026-12-15T03:00:12Z"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found in this account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
       "patch": {
         "operationId": "updateMember",
         "summary": "Change a member's role",
@@ -5252,6 +5810,108 @@
           },
           "403": {
             "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Understood, but not valid; the error says why",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/invites/{id}/resend": {
+      "post": {
+        "operationId": "resendInvite",
+        "summary": "Send an invite again",
+        "tags": [
+          "People"
+        ],
+        "description": "Mails a new link, which works once, for 7 days from now. The link in the older email stops working at once. The invite keeps its id and role. When an email went out in the last few minutes, or is about to, nothing changes and sent is false.\n\nThe limits are those of Invite someone, and this email counts: 422 for 20 invite emails a day from the account or 3 a day to one address, and when no admin of the account has confirmed their own address; 429 when all accounts together have sent too many within an hour.\n\nNeeds role: admin.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The invite's id.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "inv_0d7c5e21a94b3f86"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResentInvite"
+                },
+                "example": {
+                  "id": "inv_0d7c5e21a94b3f86",
+                  "email": "sam@example.com",
+                  "role": "viewer",
+                  "invited_by": "ops@example.com",
+                  "sent_at": "2026-12-15T03:00:12Z",
+                  "expires_at": "2026-12-15T03:00:12Z",
+                  "undelivered": false,
+                  "sent": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found in this account",
             "content": {
               "application/json": {
                 "schema": {
@@ -5801,12 +6461,54 @@
             "description": "Rules on values the job reports with its success pings, at most 10. A success that breaks one counts as a failure. Rules that no value can meet together are refused."
           },
           "email_keywords": {
-            "$ref": "#/components/schemas/EmailKeywords"
+            "$ref": "#/components/schemas/EmailKeywordsInput"
           }
         },
         "required": [
           "name"
         ],
+        "additionalProperties": false
+      },
+      "EmailKeywordsInput": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A subject with one of these is a success.",
+            "examples": [
+              [
+                "succeeded"
+              ]
+            ]
+          },
+          "fail": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A subject with one of these is a failure; checked first.",
+            "examples": [
+              [
+                "failed"
+              ]
+            ]
+          },
+          "start": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A subject with one of these starts a run.",
+            "examples": [
+              [
+                "started"
+              ]
+            ]
+          }
+        },
         "additionalProperties": false
       },
       "CheckPatch": {
@@ -5884,9 +6586,39 @@
             "description": "Replaces the rules on reported values; an empty list removes them all."
           },
           "email_keywords": {
-            "$ref": "#/components/schemas/EmailKeywords"
+            "$ref": "#/components/schemas/EmailKeywordsInput"
           }
         },
+        "additionalProperties": false
+      },
+      "NextRuns": {
+        "type": "object",
+        "properties": {
+          "time_zone": {
+            "type": "string",
+            "description": "The time zone the schedule runs in, by its IANA name.",
+            "examples": [
+              "Asia/Tbilisi"
+            ]
+          },
+          "next_runs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "The next 3 runs, soonest first, in UTC like all times of the API. They do not include a grace period.",
+            "examples": [
+              [
+                "2026-12-15T23:00:00Z"
+              ]
+            ]
+          }
+        },
+        "required": [
+          "time_zone",
+          "next_runs"
+        ],
         "additionalProperties": false
       },
       "PingList": {
@@ -5996,7 +6728,7 @@
           },
           "test": {
             "type": "boolean",
-            "description": "True for a test ping someone sent from the check's page. It has kind log, did not come from the job and changed nothing about the check.",
+            "description": "True for a test ping, sent from the check's page or with Send a test ping. It has kind log, did not come from the job and changed nothing about the check.",
             "examples": [
               false
             ]
@@ -6133,7 +6865,7 @@
           },
           "test": {
             "type": "boolean",
-            "description": "True for a test ping someone sent from the check's page. It has kind log, did not come from the job and changed nothing about the check.",
+            "description": "True for a test ping, sent from the check's page or with Send a test ping. It has kind log, did not come from the job and changed nothing about the check.",
             "examples": [
               false
             ]
@@ -6443,7 +7175,7 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "slack, webhook, ntfy or pushover. Telegram chats are connected in the interface, through the Downbeat bot.",
+            "description": "slack, webhook, ntfy or pushover. For a Telegram chat, use Connect Telegram.",
             "enum": [
               "slack",
               "webhook",
@@ -6514,6 +7246,67 @@
             ]
           }
         },
+        "additionalProperties": false
+      },
+      "ChannelTest": {
+        "type": "object",
+        "properties": {
+          "delivered": {
+            "type": "boolean",
+            "description": "Whether the service at the other end took the test alert.",
+            "examples": [
+              false
+            ]
+          },
+          "error": {
+            "type": "string",
+            "description": "Why it was not delivered, in words.",
+            "examples": [
+              "the server answered HTTP 404 (Not Found)"
+            ]
+          }
+        },
+        "required": [
+          "delivered"
+        ],
+        "additionalProperties": false
+      },
+      "TelegramLink": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Opens the Downbeat bot in a private chat. A person opens it and presses Start.",
+            "examples": [
+              "https://t.me/ExampleBot?start=Q2w8Zr5tLx0VbN4kYc7HmJpA"
+            ]
+          },
+          "group_url": {
+            "type": "string",
+            "description": "Opens Telegram to pick a group and add the bot to it. Use this one or url, not both: they carry the same code.",
+            "examples": [
+              "https://t.me/ExampleBot?startgroup=Q2w8Zr5tLx0VbN4kYc7HmJpA"
+            ]
+          },
+          "code": {
+            "type": "string",
+            "description": "The one-time code in both links. Sending the bot /start and this code does the same. Keep it secret: whoever uses it connects their chat to this account.",
+            "examples": [
+              "Q2w8Zr5tLx0VbN4kYc7HmJpA"
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the code stops working, 30 minutes after it was made."
+          }
+        },
+        "required": [
+          "url",
+          "group_url",
+          "code",
+          "expires_at"
+        ],
         "additionalProperties": false
       },
       "WindowList": {
@@ -6836,7 +7629,7 @@
           "checks": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/StatusPageCheck"
+              "$ref": "#/components/schemas/StatusPageCheckInput"
             },
             "description": "The checks to show, in order; up to 50."
           }
@@ -6844,6 +7637,178 @@
         "required": [
           "slug",
           "title"
+        ],
+        "additionalProperties": false
+      },
+      "StatusPageCheckInput": {
+        "type": "object",
+        "properties": {
+          "check_id": {
+            "type": "string",
+            "description": "The check's id.",
+            "examples": [
+              "4f1c9e2ab7d34c0e9a51f3b8c2d6e7a0"
+            ]
+          },
+          "label": {
+            "type": "string",
+            "description": "What the page calls it; empty for the check's own name.",
+            "examples": [
+              "Invoices"
+            ]
+          }
+        },
+        "required": [
+          "check_id"
+        ],
+        "additionalProperties": false
+      },
+      "StatusPageDetail": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The status page's id.",
+            "examples": [
+              "sp_2b7e4c91d05f3a68"
+            ]
+          },
+          "slug": {
+            "type": "string",
+            "description": "Its address is /status/<slug> on the app's address.",
+            "examples": [
+              "acme-jobs"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "description": "The page's public address.",
+            "examples": [
+              "https://app.downbeat.sh/status/acme-jobs"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "description": "Heading of the page.",
+            "examples": [
+              "Acme scheduled jobs"
+            ]
+          },
+          "description": {
+            "type": "string",
+            "description": "A line under the heading.",
+            "examples": [
+              "Nightly exports and billing runs."
+            ]
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StatusPageCheck"
+            },
+            "description": "The checks it shows, in order."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was made."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it last changed."
+          },
+          "current": {
+            "$ref": "#/components/schemas/StatusPageNow"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "url",
+          "title",
+          "description",
+          "checks",
+          "created_at",
+          "updated_at",
+          "current"
+        ],
+        "additionalProperties": false
+      },
+      "StatusPageNow": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "The line above the checks. down: at least one is down; maintenance: none is down and at least one is in maintenance; up: none of those, and at least one is up; waiting: nothing to report, as on a page without checks.",
+            "enum": [
+              "up",
+              "down",
+              "maintenance",
+              "waiting"
+            ],
+            "examples": [
+              "down"
+            ]
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicCheckState"
+            },
+            "description": "The checks as visitors see them, in the page's order."
+          }
+        },
+        "required": [
+          "state",
+          "checks"
+        ],
+        "additionalProperties": false
+      },
+      "PublicCheckState": {
+        "type": "object",
+        "properties": {
+          "check_id": {
+            "type": "string",
+            "description": "The check's id. Visitors do not see it.",
+            "examples": [
+              "4f1c9e2ab7d34c0e9a51f3b8c2d6e7a0"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "What the page calls it: its label, or else its own name.",
+            "examples": [
+              "Invoices"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "description": "waiting: no run yet, or none since it was resumed after an outage. paused is not counted in the overall state.",
+            "enum": [
+              "up",
+              "down",
+              "maintenance",
+              "paused",
+              "waiting"
+            ],
+            "examples": [
+              "down"
+            ]
+          },
+          "running": {
+            "type": "boolean",
+            "description": "True for a check that is down while its next run is in progress.",
+            "examples": [
+              false
+            ]
+          }
+        },
+        "required": [
+          "check_id",
+          "name",
+          "state",
+          "running"
         ],
         "additionalProperties": false
       },
@@ -6874,7 +7839,7 @@
           "checks": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/StatusPageCheck"
+              "$ref": "#/components/schemas/StatusPageCheckInput"
             },
             "description": "Replaces the checks it shows, in order."
           }
@@ -7738,22 +8703,6 @@
         ],
         "additionalProperties": false
       },
-      "Redeem": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string",
-            "description": "The promo code, in any case.",
-            "examples": [
-              "DB-K7QM-3XPA"
-            ]
-          }
-        },
-        "required": [
-          "code"
-        ],
-        "additionalProperties": false
-      },
       "AuditList": {
         "type": "object",
         "properties": {
@@ -8103,6 +9052,79 @@
         },
         "required": [
           "email"
+        ],
+        "additionalProperties": false
+      },
+      "ResentInvite": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The invite's id.",
+            "examples": [
+              "inv_0d7c5e21a94b3f86"
+            ]
+          },
+          "email": {
+            "type": "string",
+            "description": "The address it was mailed to.",
+            "examples": [
+              "sam@example.com"
+            ]
+          },
+          "role": {
+            "type": "string",
+            "description": "The role the person gets.",
+            "enum": [
+              "viewer",
+              "editor",
+              "admin"
+            ],
+            "examples": [
+              "viewer"
+            ]
+          },
+          "invited_by": {
+            "type": "string",
+            "description": "Who sent it: the person's email, or the service account and key.",
+            "examples": [
+              "ops@example.com"
+            ]
+          },
+          "sent_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was made, or sent again."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it stops working."
+          },
+          "undelivered": {
+            "type": "boolean",
+            "description": "True when the email could not be delivered, so nobody has the link.",
+            "examples": [
+              false
+            ]
+          },
+          "sent": {
+            "type": "boolean",
+            "description": "True when a new email is on its way. False when nothing was done, because one went out in the last few minutes or is about to.",
+            "examples": [
+              true
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "role",
+          "invited_by",
+          "sent_at",
+          "expires_at",
+          "undelivered",
+          "sent"
         ],
         "additionalProperties": false
       }
