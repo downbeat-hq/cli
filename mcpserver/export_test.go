@@ -1,5 +1,10 @@
 package mcpserver
 
+import "github.com/modelcontextprotocol/go-sdk/mcp"
+
+// Catch is catch.
+func (o Options) Catch(next mcp.MethodHandler) mcp.MethodHandler { return o.catch(next) }
+
 // Money is money.
 var Money = money
 

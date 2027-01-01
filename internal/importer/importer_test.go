@@ -409,3 +409,55 @@ func TestAllowed(t *testing.T) {
 		t.Errorf("tools %s", got)
 	}
 }
+
+// A panic ends one call. The caller learns nothing about it, the importer does.
+func TestPanic(t *testing.T) {
+	for _, c := range []struct {
+		name, tool, method, path string
+		value                    any
+	}{
+		{"by hand", "whoami", "GET", "/api/v1/me", "secret of the server"},
+		{"made", "list_channels", "GET", "/api/v1/channels", errors.New("secret of the server")},
+		{"in the second request", "delete_channel", "DELETE", "/api/v1/channels/12", http.ErrAbortHandler},
+		{"in a ping", "report_run", "POST", "/ping/dbk_1", "secret of the server"},
+		{"in Key", "whoami", "", "", "secret of the server"},
+		{"without a hook", "whoami", "GET", "/api/v1/me", "secret of the server"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			armed := true
+			d := &transport{before: func(r *http.Request, _ string) {
+				if armed && r.Method == c.method && r.URL.Path == c.path {
+					panic(c.value)
+				}
+			}}
+			o := mcpserver.Options{Transport: d, Key: func(ctx context.Context, _ *mcp.CallToolRequest) (string, error) {
+				if armed && c.path == "" {
+					panic(c.value)
+				}
+				return callerOf(ctx), nil
+			}}
+			var heard []string
+			if c.name != "without a hook" {
+				o.Panicked = func(ctx context.Context, where string, value any, stack []byte) {
+					heard = append(heard, where)
+					if value != c.value || callerOf(ctx) != "dbk_1" || !strings.Contains(string(stack), "importer_test.go") {
+						t.Errorf("%v in %q at %s", value, callerOf(ctx), stack)
+					}
+				}
+			}
+			cs := connect(t, serve(t, o, true), "dbk_1")
+			args := map[string]map[string]any{"delete_channel": {"id": 12, "confirm_name": "of dbk_1"}, "report_run": {"check": "job", "event": "success"}}[c.tool]
+			text, bad := call(cs, c.tool, args)
+			if !bad || !strings.HasPrefix(text, "something went wrong inside Downbeat.") || strings.Contains(text, "secret") || strings.Contains(text, ".go") {
+				t.Errorf("the caller got %q", text)
+			}
+			if o.Panicked != nil && !slices.Equal(heard, []string{c.tool}) {
+				t.Errorf("heard of %v", heard)
+			}
+			armed = false
+			if text, bad := call(cs, c.tool, args); bad {
+				t.Errorf("the next call: %s", text)
+			}
+		})
+	}
+}

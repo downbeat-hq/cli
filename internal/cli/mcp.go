@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/downbeat-hq/cli/internal/api"
@@ -50,6 +51,9 @@ func cmdMCP(ctx context.Context, args []string, env Env) error {
 	s, err := tools.Server(mcpserver.Options{
 		Key:     func(context.Context, *mcp.CallToolRequest) (string, error) { return c.APIKey, nil },
 		BaseURL: c.BaseURL, UserAgent: UserAgent(), Version: Version, ReadOnly: *readOnly, Only: only,
+		Panicked: func(_ context.Context, where string, value any, stack []byte) {
+			fmt.Fprintf(env.Stderr, "downbeat: %s: panic: %v\n%s", where, value, stack)
+		},
 	})
 	if err != nil {
 		return err

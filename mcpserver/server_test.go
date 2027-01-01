@@ -298,3 +298,13 @@ func TestUnknownValues(t *testing.T) {
 		t.Fatalf("%+v %+v", pings, events)
 	}
 }
+
+// internal/importer tests panics in tools.
+func TestPanicOutsideTools(t *testing.T) {
+	var heard string
+	o := mcpserver.Options{Panicked: func(_ context.Context, where string, value any, _ []byte) { heard = where + ": " + value.(string) }}
+	res, err := o.Catch(func(context.Context, string, mcp.Request) (mcp.Result, error) { panic("oops") })(t.Context(), "tools/list", nil)
+	if res != nil || err == nil || strings.Contains(err.Error(), "oops") || heard != "tools/list: oops" {
+		t.Errorf("%v, %v, heard %q", res, err, heard)
+	}
+}

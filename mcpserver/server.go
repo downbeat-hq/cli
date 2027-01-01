@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -46,6 +47,12 @@ type Options struct {
 	// Once makes report_run send its ping once. Otherwise it tries up to four
 	// times, seconds apart, when Downbeat cannot be reached or is overloaded.
 	Once bool
+	// Panicked hears of a panic: in which tool, or which MCP method when it was
+	// not in a tool, what it was, and the stack. The panic ends that call only,
+	// and the caller learns no more than that something went wrong. Nil ignores
+	// the details. A panic in a goroutine that Transport or Key starts is not
+	// caught.
+	Panicked func(ctx context.Context, where string, value any, stack []byte)
 	// Version is the server's own version, for clients to show.
 	Version string
 	// Allowed says whether an operation of the API, by its operationId, is for
@@ -128,10 +135,38 @@ func (t *Tools) Server(o Options) (*mcp.Server, error) {
 	instructions += aboutOthers + strings.Join(areas, ", ") + "."
 	s := mcp.NewServer(&mcp.Implementation{Name: "downbeat", Title: "Downbeat", Version: o.Version},
 		&mcp.ServerOptions{Instructions: instructions})
+	s.AddReceivingMiddleware(o.catch)
 	for _, addTo := range b.tools {
 		addTo(s)
 	}
 	return s, nil
+}
+
+// catch turns a panic into an answer. The MCP library does not, so one would
+// end the process.
+func (o Options) catch(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (res mcp.Result, err error) {
+		defer func() {
+			value := recover()
+			if value == nil {
+				return
+			}
+			where := method
+			broken := errors.New("something went wrong inside Downbeat. If this was to change something, check whether it did before you try again")
+			if call, ok := req.(*mcp.CallToolRequest); ok {
+				where = call.Params.Name
+				failed := &mcp.CallToolResult{}
+				failed.SetError(broken)
+				res, err = failed, nil
+			} else {
+				res, err = nil, broken
+			}
+			if o.Panicked != nil {
+				o.Panicked(ctx, where, value, debug.Stack())
+			}
+		}()
+		return next(ctx, method, req)
+	}
 }
 
 // A builder collects the tools of a server.
