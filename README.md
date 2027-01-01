@@ -135,6 +135,36 @@ plan has no room for the check.
 
 ## Use it from an AI agent (MCP)
 
+There are two ways to connect an agent, with the same tools:
+
+- **The hosted server**, `https://app.downbeat.sh/mcp`. Nothing to install:
+  you sign in, or the agent uses an API key. Choose this one for most agents.
+  It also works for those on the web, such as Claude and ChatGPT.
+- **`downbeat mcp`**, on your own machine, with an API key. Choose it when your
+  agent can only start local programs, or when it reports its own runs over an
+  unreliable connection: `downbeat mcp` tries to send a report up to four
+  times.
+
+### The hosted server
+
+In Claude Code:
+
+```sh
+claude mcp add --transport http downbeat https://app.downbeat.sh/mcp
+claude mcp login downbeat
+```
+
+A Downbeat page opens in your browser, where you choose the account and the
+role. The agent never gets more than your own role, and you can disconnect it
+under **Settings → Connected agents**.
+
+Claude on the web, ChatGPT, Codex and VS Code on the desktop can sign in too.
+Any other agent, and one that runs without a person, uses an API key.
+[Connect an AI agent](https://app.downbeat.sh/docs/api#agents) has the steps
+for each of them, and the limits, such as 120 tool calls a minute.
+
+### On your own machine
+
 `downbeat mcp` speaks MCP over stdin and stdout. Add it to your agent's
 MCP settings, for example in Claude Code:
 
@@ -156,9 +186,12 @@ or in a JSON MCP configuration:
 }
 ```
 
-**Give an agent an editor key.** It can then look after checks, channels,
-maintenance windows and status pages. An admin key also lets it invite
-people, change their roles and make API keys, so use one only on purpose.
+### What an agent can do
+
+**Give an agent the editor role.** It can then look after checks, channels,
+maintenance windows and status pages. The admin role also lets it invite
+people, change their roles and make API keys, so give it only on purpose. No
+agent can change billing or how you sign in.
 
 There is a tool for everything the
 [API](https://app.downbeat.sh/docs/api) offers, except the sync that only the
@@ -171,10 +204,10 @@ Kubernetes agent sends. By area:
 | `maintenance` | `list_maintenance_windows`, `get_maintenance_window`, `create_maintenance_window`, `update_maintenance_window`, `end_maintenance_window`, `delete_maintenance_window` |
 | `status-pages` | `list_status_pages`, `get_status_page`, `create_status_page`, `update_status_page`, `delete_status_page` |
 | `kubernetes` | `list_clusters`, `get_cluster`, `delete_cluster`, `forget_agent` |
-| `people` | `list_members`, `get_member`, `update_member`, `remove_member`, `list_invites`, `create_invite`, `resend_invite`, `cancel_invite` (all but `list_members` and `get_member` need an admin key) |
-| `service-accounts` | `list_service_accounts`, `get_service_account`, `create_service_account`, `update_service_account`, `delete_service_account`, `create_key`, `revoke_key` (admin key) |
+| `people` | `list_members`, `get_member`, `update_member`, `remove_member`, `list_invites`, `create_invite`, `resend_invite`, `cancel_invite` (all but `list_members` and `get_member` need the admin role) |
+| `service-accounts` | `list_service_accounts`, `get_service_account`, `create_service_account`, `update_service_account`, `delete_service_account`, `create_key`, `revoke_key` (admin role) |
 | `billing` | `get_billing`: to read only. A person changes the plan, in the web app |
-| `account` | `whoami`, `update_account`, `list_audit_log` (admin key for the last two) |
+| `account` | `whoami`, `update_account`, `list_audit_log` (admin role for the last two) |
 
 `downbeat mcp --only checks,channels` offers only the tools of those areas,
 and `whoami`, so an agent need not carry them all. Maintenance windows and

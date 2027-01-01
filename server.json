@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "sh.downbeat/downbeat",
+  "title": "Downbeat",
+  "description": "Monitor cron jobs, Kubernetes CronJobs and pipelines: manage checks, alerts and status pages.",
+  "version": "1.0.0",
+  "websiteUrl": "https://app.downbeat.sh/docs/api#agents",
+  "repository": {
+    "url": "https://github.com/downbeat-hq/cli",
+    "source": "github",
+    "id": "1501299555"
+  },
+  "icons": [
+    {
+      "src": "https://downbeat.sh/apple-touch-icon.png",
+      "mimeType": "image/png",
+      "sizes": ["180x180"]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://app.downbeat.sh/mcp"
+    }
+  ]
+}
