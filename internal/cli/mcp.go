@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/downbeat-hq/cli/internal/api"
-	"github.com/downbeat-hq/cli/internal/mcpserver"
+	"github.com/downbeat-hq/cli/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
