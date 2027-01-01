@@ -189,6 +189,9 @@ func printCheck(env Env, c *api.Check) {
 	if len(c.AlertEmails) > 0 {
 		row("Alert emails", strings.Join(c.AlertEmails, ", "))
 	}
+	if len(c.UnconfirmedEmails) > 0 {
+		row("Unconfirmed", strings.Join(c.UnconfirmedEmails, ", ")+" (no alerts until confirmed)")
+	}
 	if len(c.ChannelIDs) > 0 {
 		ids := int64List(c.ChannelIDs)
 		row("Channels", ids.String())
@@ -505,7 +508,13 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 	if *asJSON {
 		return printJSON(env.Stdout, map[string]any{"events": events})
 	}
-	fmt.Fprintln(tw, "TIME\tKIND\tREASON")
+	// The last column is there only when an event in the list sent alerts.
+	alerted := slices.ContainsFunc(events, func(e api.Event) bool { return len(e.Alerts) > 0 })
+	header := "TIME\tKIND\tREASON"
+	if alerted {
+		header += "\tALERTS"
+	}
+	fmt.Fprintln(tw, header)
 	for _, e := range events {
 		reason := e.Reason
 		if e.Detail != "" {
@@ -514,9 +523,33 @@ func checksHistory(ctx context.Context, args []string, env Env, what string) err
 		if e.Muted {
 			reason += " (muted)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", e.At.Local().Format(time.DateTime), e.Kind, reason)
+		fmt.Fprintf(tw, "%s\t%s\t%s", e.At.Local().Format(time.DateTime), e.Kind, reason)
+		if alerted {
+			fmt.Fprint(tw, "\t"+deliveries(e.Alerts))
+		}
+		fmt.Fprintln(tw)
 	}
 	return tw.Flush()
+}
+
+// deliveries says how an event's alerts went: "ops@example.com sent,
+// channel 3 failed: the server answered HTTP 500".
+func deliveries(alerts []api.Delivery) string {
+	if len(alerts) == 0 {
+		return "-"
+	}
+	out := make([]string, len(alerts))
+	for i, a := range alerts {
+		to := a.Email
+		if to == "" {
+			to = fmt.Sprintf("channel %d", a.ChannelID)
+		}
+		out[i] = to + " " + a.Status
+		if a.Error != "" {
+			out[i] += ": " + a.Error
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 func checksOutput(ctx context.Context, args []string, env Env) error {
