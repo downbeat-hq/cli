@@ -15,6 +15,9 @@ addresses, internal hostnames, keys or anything else from the private
   every other operation in the public API description, which is
   `internal/openapi/openapi.json` for `downbeat mcp`. Tools that change
   something are left out by `--read-only`, and none may change billing.
+  Downbeat's own server imports the package too: it sends nothing about
+  the machine, exports no type of `internal/`, and keeps no key between two calls.
+  `internal/importer` tests it from that side.
 - When the API changes, refresh the description and run the tests:
   `curl -fsS https://app.downbeat.sh/api/v1/openapi.json | jq . > internal/openapi/openapi.json`.
   New operations become tools by themselves. Add them to the table in

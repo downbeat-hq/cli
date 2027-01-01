@@ -8,11 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -459,5 +464,49 @@ func TestPanic(t *testing.T) {
 				t.Errorf("the next call: %s", text)
 			}
 		})
+	}
+}
+
+// Nothing exported has a type that another module cannot name.
+func TestSurface(t *testing.T) {
+	files, err := filepath.Glob("../../mcpserver/*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatal(files, err)
+	}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		internal := map[string]bool{}
+		for _, i := range f.Imports {
+			if p := strings.Trim(i.Path.Value, `"`); strings.Contains(p, "/internal/") {
+				internal[path.Base(p)] = true
+			}
+		}
+		ast.FileExports(f)
+		ast.Inspect(f, func(n ast.Node) bool {
+			if s, ok := n.(*ast.SelectorExpr); ok {
+				if x, ok := s.X.(*ast.Ident); ok && internal[x.Name] {
+					t.Errorf("%s: %s.%s is in what the package exports", file, x.Name, s.Sel.Name)
+				}
+			}
+			_, body := n.(*ast.BlockStmt)
+			return !body
+		})
+	}
+}
+
+// The importer can hold its own description against the tools.
+func TestMissing(t *testing.T) {
+	tools, err := mcpserver.Load([]byte(description))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := tools.Missing(); err != nil || !slices.Contains(got, "create_check: the description has no operation createCheck") {
+		t.Errorf("%v, %v", got, err)
 	}
 }

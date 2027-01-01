@@ -297,13 +297,9 @@ type nameSource struct {
 	field string // what it is known by: name, title or email
 }
 
-// apiTools makes a tool for each operation of the description doc that is not
-// in leftOut and does not change billing.
-func apiTools(doc []byte) ([]*apiTool, error) {
-	var d description
-	if err := json.Unmarshal(doc, &d); err != nil {
-		return nil, fmt.Errorf("the API description: %w", err)
-	}
+// tools makes a tool for each operation that is not in leftOut and does not
+// change billing.
+func (d *description) tools() ([]*apiTool, error) {
 	var ops []*operation
 	for _, path := range slices.Sorted(maps.Keys(d.Paths)) {
 		for _, method := range slices.Sorted(maps.Keys(d.Paths[path])) {

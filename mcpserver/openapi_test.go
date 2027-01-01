@@ -903,3 +903,79 @@ func TestAnswersOfCheckTools(t *testing.T) {
 		}
 	}
 }
+
+// Missing finds what the tools written by hand do not know. It compares names;
+// testCheckFields and TestAnswersOfCheckTools compare what is sent and returned.
+func TestMissing(t *testing.T) {
+	missing := func(b []byte) []string {
+		t.Helper()
+		got, err := load(t, b).Missing()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	everyDescription(t, func(t *testing.T, _ doc, b []byte) {
+		if got := missing(b); len(got) > 0 {
+			t.Errorf("missing:\n%s", strings.Join(got, "\n"))
+		}
+	})
+
+	var api map[string]any
+	if err := json.Unmarshal(openapi.JSON, &api); err != nil {
+		t.Fatal(err)
+	}
+	at := func(path ...string) map[string]any {
+		m := api
+		for _, k := range path {
+			m = m[k].(map[string]any)
+		}
+		return m
+	}
+	fields := func(schema string) map[string]any { return at("components", "schemas", schema, "properties") }
+	text := map[string]any{"type": "string"}
+	fields("NewCheck")["owner"] = text
+	fields("Assertion")["unit"] = text
+	fields("EmailKeywordsInput")["skip"] = text
+	fields("Kubernetes")["zone"] = text
+	fields("PingDetail")["truncated"] = text
+	fields("Delivery")["tries"] = text
+	fields("Me")["team"] = text
+	kind := fields("Channel")["kind"].(map[string]any)
+	kind["enum"] = append(kind["enum"].([]any), "pager")
+	list := at("paths", "/api/v1/checks/{id}/events", "get")
+	list["parameters"] = append(list["parameters"].([]any), map[string]any{"name": "since", "in": "query", "schema": text})
+	ping := at("paths", "/ping/{key}/log", "post")
+	ping["parameters"] = append(ping["parameters"].([]any), map[string]any{"name": "level", "in": "query", "schema": text})
+	delete(at("paths"), "/api/v1/checks/{id}/pause")
+	b, _ := json.Marshal(api)
+	want := []string{
+		"create_check does not take assertions.unit (createCheck)",
+		"create_check does not take email_keywords.skip (createCheck)",
+		"create_check does not take owner (createCheck)",
+		"create_check does not return assertions.unit (createCheck)",
+		"create_check does not return kubernetes.zone (createCheck)",
+		"get_check does not return assertions.unit (getCheck)",
+		"get_check does not return kubernetes.zone (getCheck)",
+		"whoami does not return team (getMe)",
+		"get_output does not return truncated (getPing)",
+		"list_events does not take since (listEvents)",
+		"list_events does not return events.alerts.tries (listEvents)",
+		"pause_check: the description has no operation pauseCheck",
+		"report_run does not take level (pingLog)",
+		"resume_check does not return assertions.unit (resumeCheck)",
+		"resume_check does not return kubernetes.zone (resumeCheck)",
+		"update_check does not take assertions.unit (updateCheck)",
+		"update_check does not take email_keywords.skip (updateCheck)",
+		"update_check does not return assertions.unit (updateCheck)",
+		"update_check does not return kubernetes.zone (updateCheck)",
+		"create_check does not mention pager at channel_ids",
+		"update_check does not mention pager at channel_ids",
+	}
+	if got := missing(b); !slices.Equal(got, want) {
+		t.Errorf("missing:\n%s", strings.Join(got, "\n"))
+	}
+	if got := missing([]byte(`{}`)); len(got) != 17 || !strings.Contains(got[16], "kinds of channel") {
+		t.Errorf("an empty description: %q", got)
+	}
+}

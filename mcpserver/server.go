@@ -1,12 +1,21 @@
 // Package mcpserver is Downbeat as an MCP server: tools that let an AI
 // agent do what the Downbeat API can do, and report runs, its own long runs
-// included. The tools for checks are written by hand in this file; those for
-// every other operation are made from the API's description (openapi.go). It
-// speaks MCP over stdin and stdout.
+// included. The tools for checks are written by hand; those for every other
+// operation are made from the API's description.
+//
+// It is for the command downbeat mcp, which serves one person over stdin and
+// stdout, and for Downbeat itself, which serves many over HTTP. It is public
+// only because those are two modules. Its interface may change with any 0.x
+// version.
+//
+// [Load] makes the tools from a description, and [Tools.Server] builds a server
+// for the SDK's transports. The package sends nothing about the machine it runs
+// on: keys, addresses and names come from [Options].
 package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -38,7 +47,8 @@ type Options struct {
 	Key func(ctx context.Context, req *mcp.CallToolRequest) (string, error)
 	// Transport sends the requests to the API and to the ping URLs. Their
 	// context comes from the context of the tool call. The caller sees its
-	// errors. http.DefaultTransport when nil.
+	// errors. When nil it is http.DefaultTransport, which takes a proxy from the
+	// environment.
 	Transport http.RoundTripper
 	// BaseURL is the address of the API, https://app.downbeat.sh when empty.
 	BaseURL string
@@ -91,16 +101,24 @@ const aboutOthers = `Other tools take ids: get them from the list tools, also ch
 
 // Tools are the tools for an API description. One value can make any number of
 // servers, also at the same time.
-type Tools struct{ ops []*apiTool }
+type Tools struct {
+	d   description
+	ops []*apiTool
+}
 
 // Load makes the tools for description, an OpenAPI description of the Downbeat
 // API in JSON. It fails on an operation that it has no rule for.
 func Load(description []byte) (*Tools, error) {
-	ops, err := apiTools(description)
+	t := &Tools{}
+	if err := json.Unmarshal(description, &t.d); err != nil {
+		return nil, fmt.Errorf("the API description: %w", err)
+	}
+	ops, err := t.d.tools()
 	if err != nil {
 		return nil, err
 	}
-	return &Tools{ops}, nil
+	t.ops = ops
+	return t, nil
 }
 
 // Server builds a server with the tools that o leaves in. It can serve any
