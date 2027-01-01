@@ -4,9 +4,9 @@
 // operation are made from the API's description.
 //
 // It is for the command downbeat mcp, which serves one person over stdin and
-// stdout, and for Downbeat itself, which serves many over HTTP. It is public
-// only because those are two modules. Its interface may change with any 0.x
-// version.
+// stdout, and for a server that serves many callers over HTTP. It is public so
+// that Downbeat's own code in another module can import it: its interface may
+// change with any 0.x version.
 //
 // [Load] makes the tools from a description, and [Tools.Server] builds a server
 // for the SDK's transports. The package sends nothing about the machine it runs
