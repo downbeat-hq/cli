@@ -50,7 +50,7 @@ Usage:
   downbeat ping KIND [flags]                   send one ping
   downbeat checks SUBCOMMAND [flags]           list, create, change and delete checks
   downbeat whoami                              who the API key is
-  downbeat mcp [--read-only]                   MCP server on stdin/stdout for AI agents
+  downbeat mcp [--read-only] [--only AREAS]    MCP server on stdin/stdout for AI agents
   downbeat version
 
 Settings:

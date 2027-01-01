@@ -689,12 +689,12 @@ func TestMCP(t *testing.T) {
 		return text
 	}
 
-	ro := connect("--read-only")
-	if got := tools(ro); !slices.Equal(got, []string{"get_check", "get_output", "list_checks", "list_events", "list_pings", "whoami"}) {
+	ro := connect("--read-only", "--only", "checks")
+	if got := tools(ro); !slices.Contains(got, "list_checks") || slices.Contains(got, "create_check") || slices.Contains(got, "report_run") || slices.Contains(got, "list_channels") {
 		t.Fatalf("read-only tools %v", got)
 	}
 	cs := connect()
-	if got := tools(cs); len(got) != 12 {
+	if got := tools(cs); len(got) <= 12 || !slices.Contains(got, "create_maintenance_window") {
 		t.Fatalf("tools %v", got)
 	}
 
@@ -718,6 +718,25 @@ func TestMCP(t *testing.T) {
 	}
 	call(cs, "create_check", map[string]any{"name": name("mcp bad")}, true, nil)
 	call(cs, "create_check", map[string]any{"name": name("mcp bad tz"), "cron": "0 3 * * *", "time_zone": "Mars/Base"}, true, nil)
+
+	// Tools made from the API description: a window that is over before it
+	// would begin.
+	var window struct {
+		ID, Name string
+		CheckIDs []string `json:"check_ids"`
+	}
+	begins := time.Now().Add(24 * time.Hour).UTC()
+	call(cs, "create_maintenance_window", map[string]any{"name": n, "starts_at": begins, "ends_at": begins.Add(time.Hour), "check_ids": []string{id}}, false, &window)
+	wid := window.ID
+	deleteWindow := map[string]any{"id": wid, "confirm_name": n + " 2"}
+	call(cs, "delete_maintenance_window", deleteWindow, true, nil)
+	call(cs, "update_maintenance_window", map[string]any{"id": wid, "name": n + " 2"}, false, &window)
+	if window.Name != n+" 2" || !slices.Equal(window.CheckIDs, []string{id}) {
+		t.Errorf("window %+v", window)
+	}
+	call(cs, "delete_maintenance_window", deleteWindow, false, nil)
+	call(cs, "get_maintenance_window", map[string]any{"id": wid}, true, nil)
+	call(cs, "create_maintenance_window", map[string]any{"name": n, "starts_at": begins, "ends_at": begins, "check_ids": []string{id}}, true, nil)
 
 	var rep struct {
 		RunID string `json:"run_id"`

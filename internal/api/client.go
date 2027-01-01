@@ -61,21 +61,24 @@ func IsNotFound(err error) bool {
 // ErrNoKey is returned by calls that need an API key when none is set.
 var ErrNoKey = errors.New("no API key: set DOWNBEAT_API_KEY (make one under Settings, Service accounts)")
 
-func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
+// Call sends one request and returns the answer as it came, nil when it has
+// no body. path starts with /api/ and is escaped already; in is sent as JSON
+// unless it is nil.
+func (c *Client) Call(ctx context.Context, method, path string, in any) (json.RawMessage, error) {
 	if c.APIKey == "" {
-		return ErrNoKey
+		return nil, ErrNoKey
 	}
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	req.Header.Set("Accept", "application/json")
@@ -87,12 +90,12 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		e := &Error{Status: resp.StatusCode}
@@ -105,10 +108,21 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		if e.Message == "" {
 			e.Message = strings.TrimSpace(http.StatusText(resp.StatusCode))
 		}
-		return e
+		return nil, e
 	}
-	if out == nil || resp.StatusCode == http.StatusNoContent {
-		return nil
+	if resp.StatusCode == http.StatusNoContent || len(data) == 0 {
+		return nil, nil
+	}
+	if !json.Valid(data) {
+		return nil, fmt.Errorf("the answer to %s %s is not JSON", method, path)
+	}
+	return data, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
+	data, err := c.Call(ctx, method, path, in)
+	if err != nil || out == nil {
+		return err
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("reading the answer to %s %s: %w", method, path, err)
@@ -131,6 +145,9 @@ type Check struct {
 	MaxRuntimeSeconds int64    `json:"max_runtime_seconds,omitempty"`
 	HeartbeatSeconds  int64    `json:"heartbeat_seconds,omitempty"`
 	AlertEmails       []string `json:"alert_emails"`
+	// UnconfirmedEmails are those of AlertEmails that get no alerts yet,
+	// because nobody has confirmed them.
+	UnconfirmedEmails []string `json:"unconfirmed_emails,omitempty"`
 	ChannelIDs        []int64  `json:"channel_ids"`
 	// LastPingAt is nil until the job first reports a run.
 	LastPingAt *time.Time `json:"last_ping_at"`
@@ -144,6 +161,17 @@ type Check struct {
 	Kubernetes   *Kubernetes `json:"kubernetes,omitempty"`
 	// Assertions are rules on the values a job reports.
 	Assertions []Assertion `json:"assertions,omitempty"`
+	// EmailAddress takes pings by email. It is a secret, like PingURL.
+	EmailAddress  string         `json:"email_address,omitempty"`
+	EmailKeywords *EmailKeywords `json:"email_keywords,omitempty"`
+}
+
+// EmailKeywords say what an email to a check's address reports, by words in
+// its subject. With none, every email is a success.
+type EmailKeywords struct {
+	Success []string `json:"success,omitzero" jsonschema:"a subject with one of these is a success"`
+	Fail    []string `json:"fail,omitzero" jsonschema:"a subject with one of these is a failure; checked first"`
+	Start   []string `json:"start,omitzero" jsonschema:"a subject with one of these starts a run"`
 }
 
 // Kubernetes names the CronJob a check made by the agent watches.
@@ -156,30 +184,32 @@ type Kubernetes struct {
 
 // NewCheck is the body of Create a check.
 type NewCheck struct {
-	Name              string      `json:"name"`
-	Cron              string      `json:"cron,omitempty"`
-	IntervalSeconds   int64       `json:"interval_seconds,omitempty"`
-	TimeZone          string      `json:"time_zone,omitempty"`
-	GraceSeconds      *int64      `json:"grace_seconds,omitempty"`
-	MaxRuntimeSeconds int64       `json:"max_runtime_seconds,omitempty"`
-	HeartbeatSeconds  int64       `json:"heartbeat_seconds,omitempty"`
-	Assertions        []Assertion `json:"assertions,omitempty"`
-	AlertEmails       []string    `json:"alert_emails,omitempty"`
-	ChannelIDs        []int64     `json:"channel_ids,omitempty"`
+	Name              string         `json:"name"`
+	Cron              string         `json:"cron,omitempty"`
+	IntervalSeconds   int64          `json:"interval_seconds,omitempty"`
+	TimeZone          string         `json:"time_zone,omitempty"`
+	GraceSeconds      *int64         `json:"grace_seconds,omitempty"`
+	MaxRuntimeSeconds int64          `json:"max_runtime_seconds,omitempty"`
+	HeartbeatSeconds  int64          `json:"heartbeat_seconds,omitempty"`
+	Assertions        []Assertion    `json:"assertions,omitempty"`
+	AlertEmails       []string       `json:"alert_emails,omitempty"`
+	ChannelIDs        []int64        `json:"channel_ids,omitempty"`
+	EmailKeywords     *EmailKeywords `json:"email_keywords,omitempty"`
 }
 
 // CheckPatch is the body of Change a check: nil fields stay as they are.
 type CheckPatch struct {
-	Name              *string      `json:"name,omitempty"`
-	Cron              *string      `json:"cron,omitempty"`
-	IntervalSeconds   *int64       `json:"interval_seconds,omitempty"`
-	TimeZone          *string      `json:"time_zone,omitempty"`
-	GraceSeconds      *int64       `json:"grace_seconds,omitempty"`
-	MaxRuntimeSeconds *int64       `json:"max_runtime_seconds,omitempty"`
-	HeartbeatSeconds  *int64       `json:"heartbeat_seconds,omitempty"`
-	Assertions        *[]Assertion `json:"assertions,omitempty"`
-	AlertEmails       *[]string    `json:"alert_emails,omitempty"`
-	ChannelIDs        *[]int64     `json:"channel_ids,omitempty"`
+	Name              *string        `json:"name,omitempty"`
+	Cron              *string        `json:"cron,omitempty"`
+	IntervalSeconds   *int64         `json:"interval_seconds,omitempty"`
+	TimeZone          *string        `json:"time_zone,omitempty"`
+	GraceSeconds      *int64         `json:"grace_seconds,omitempty"`
+	MaxRuntimeSeconds *int64         `json:"max_runtime_seconds,omitempty"`
+	HeartbeatSeconds  *int64         `json:"heartbeat_seconds,omitempty"`
+	Assertions        *[]Assertion   `json:"assertions,omitempty"`
+	AlertEmails       *[]string      `json:"alert_emails,omitempty"`
+	ChannelIDs        *[]int64       `json:"channel_ids,omitempty"`
+	EmailKeywords     *EmailKeywords `json:"email_keywords,omitempty"`
 }
 
 // Ping is one stored ping.
@@ -187,10 +217,13 @@ type Ping struct {
 	ID         int64     `json:"id,omitempty"`
 	Kind       string    `json:"kind"`
 	ReceivedAt time.Time `json:"received_at"`
-	ExitCode   *int      `json:"exit_code,omitempty"`
-	DurationMS *int64    `json:"duration_ms,omitempty"`
-	SourceIP   *string   `json:"source_ip,omitempty"`
-	RunID      *string   `json:"run_id,omitempty"`
+	// HappenedAt is set when the job said that the ping had to wait.
+	HappenedAt *time.Time `json:"happened_at,omitempty"`
+	ExitCode   *int       `json:"exit_code,omitempty"`
+	DurationMS *int64     `json:"duration_ms,omitempty"`
+	SourceIP   *string    `json:"source_ip,omitempty"`
+	RunID      *string    `json:"run_id,omitempty"`
+	RunURL     *string    `json:"run_url,omitempty"`
 	// Test marks a test ping someone sent from Downbeat. Its kind is log and
 	// it changes nothing about the check.
 	Test    bool `json:"test"`
@@ -214,10 +247,23 @@ type Event struct {
 	Kind   string `json:"kind"`
 	Reason string `json:"reason,omitempty"`
 	// Detail says more about the reason, e.g. which assertion broke.
-	Detail string    `json:"detail,omitempty"`
-	At     time.Time `json:"at"`
+	Detail string `json:"detail,omitempty"`
+	// Note says so when Downbeat itself could not receive pings at the time.
+	Note string    `json:"note,omitempty"`
+	At   time.Time `json:"at"`
 	// Muted means that no alert was sent for this event.
 	Muted bool `json:"muted"`
+	// Alerts say how the alert went, for each address and channel.
+	Alerts []Delivery `json:"alerts,omitempty"`
+}
+
+// Delivery is one alert on its way to an address or a channel.
+type Delivery struct {
+	Email     string     `json:"email,omitempty"`
+	ChannelID int64      `json:"channel_id,omitempty"`
+	Status    string     `json:"status"`
+	SentAt    *time.Time `json:"sent_at"`
+	Error     string     `json:"error,omitempty"`
 }
 
 // Me says who the key is.

@@ -181,7 +181,7 @@ func (s *Server) add(n api.NewCheck) *api.Check {
 	}
 	c := &api.Check{ID: id, Name: n.Name, Status: "new", PingURL: s.URL + "/ping/" + key,
 		Cron: n.Cron, IntervalSeconds: n.IntervalSeconds, TimeZone: tz, GraceSeconds: grace,
-		MaxRuntimeSeconds: n.MaxRuntimeSeconds, HeartbeatSeconds: n.HeartbeatSeconds, Assertions: n.Assertions, AlertEmails: n.AlertEmails, ChannelIDs: n.ChannelIDs,
+		MaxRuntimeSeconds: n.MaxRuntimeSeconds, HeartbeatSeconds: n.HeartbeatSeconds, Assertions: n.Assertions, AlertEmails: n.AlertEmails, ChannelIDs: n.ChannelIDs, EmailKeywords: n.EmailKeywords,
 		CreatedAt: at}
 	c.NextDeadline = deadline(c)
 	if c.AlertEmails == nil {
@@ -306,6 +306,9 @@ func (s *Server) patch(w http.ResponseWriter, r *http.Request, c *api.Check) {
 	}
 	if p.ChannelIDs != nil {
 		c.ChannelIDs = *p.ChannelIDs
+	}
+	if p.EmailKeywords != nil {
+		c.EmailKeywords = p.EmailKeywords
 	}
 	write(w, 200, c)
 }
