@@ -5371,7 +5371,8 @@
                       "action": "updateCheck",
                       "target": "4f1c9e2ab7d34c0e9a51f3b8c2d6e7a0",
                       "detail": "nightly backup",
-                      "ip": "203.0.113.7"
+                      "ip": "203.0.113.7",
+                      "via": "mcp"
                     }
                   ]
                 }
@@ -9140,6 +9141,13 @@
             "description": "Address the request came from.",
             "examples": [
               "203.0.113.7"
+            ]
+          },
+          "via": {
+            "type": "string",
+            "description": "Only when it was done through an agent: the agent's client, or mcp when that is not known. Left out for everything else, also when an agent calls the API itself with a key.",
+            "examples": [
+              "mcp"
             ]
           }
         },
