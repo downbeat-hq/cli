@@ -24,6 +24,9 @@ type Client struct {
 	APIKey    string
 	UserAgent string
 	HTTP      *http.Client
+	// NoKey sends requests without a key, for an HTTP client that knows who
+	// calls. Otherwise a missing key is ErrNoKey.
+	NoKey bool
 }
 
 // New returns a client for baseURL (DefaultBaseURL when empty).
@@ -52,6 +55,10 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("%s (HTTP %d)", e.Message, e.Status)
 }
 
+// redirects is what went wrong when an HTTP client that follows no redirects
+// gets one.
+const redirects = "this address redirects, and redirects are not followed: use the address it leads to"
+
 // IsNotFound reports whether err is a 404 from the API.
 func IsNotFound(err error) bool {
 	var e *Error
@@ -65,7 +72,7 @@ var ErrNoKey = errors.New("no API key: set DOWNBEAT_API_KEY (make one under Sett
 // no body. path starts with /api/ and is escaped already; in is sent as JSON
 // unless it is nil.
 func (c *Client) Call(ctx context.Context, method, path string, in any) (json.RawMessage, error) {
-	if c.APIKey == "" {
+	if c.APIKey == "" && !c.NoKey {
 		return nil, ErrNoKey
 	}
 	var body io.Reader
@@ -80,7 +87,9 @@ func (c *Client) Call(ctx context.Context, method, path string, in any) (json.Ra
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
 	req.Header.Set("Accept", "application/json")
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -104,6 +113,9 @@ func (c *Client) Call(ctx context.Context, method, path string, in any) (json.Ra
 		}
 		if json.Unmarshal(data, &msg) == nil {
 			e.Message = msg.Error
+		}
+		if resp.StatusCode < 400 {
+			e.Message = redirects
 		}
 		if e.Message == "" {
 			e.Message = strings.TrimSpace(http.StatusText(resp.StatusCode))

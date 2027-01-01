@@ -6,8 +6,6 @@ package run
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -83,7 +81,7 @@ func Command(ctx context.Context, argv []string, o Options) (Result, error) {
 		o.PingTimeout = 30 * time.Second
 	}
 	if o.RunID == "" {
-		o.RunID = NewRunID()
+		o.RunID = api.NewRunID()
 	}
 	res := Result{RunID: o.RunID}
 
@@ -317,13 +315,6 @@ func exitCode(cmd *exec.Cmd, err error) int {
 		return c
 	}
 	return 1
-}
-
-// NewRunID returns a random run id.
-func NewRunID() string {
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
 }
 
 // tail keeps the last n bytes written to it.

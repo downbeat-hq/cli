@@ -3,6 +3,7 @@ package mcpserver_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,16 +12,15 @@ import (
 
 	"github.com/downbeat-hq/cli/internal/api"
 	"github.com/downbeat-hq/cli/internal/fake"
-	"github.com/downbeat-hq/cli/internal/mcpserver"
+	"github.com/downbeat-hq/cli/internal/openapi"
+	"github.com/downbeat-hq/cli/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // connect returns a session with the tools for checks.
 func connect(t *testing.T, f *fake.Server, readOnly bool) *mcp.ClientSession {
 	t.Helper()
-	p := api.NewPinger("test")
-	p.Backoff = time.Millisecond
-	return connectTo(t, mcpserver.New(mcpserver.Options{Client: api.New(f.URL, fake.Key, "test"), Pinger: p, Version: "test",
+	return connectTo(t, server(t, openapi.JSON, mcpserver.Options{BaseURL: f.URL, Version: "test",
 		ReadOnly: readOnly, Only: []string{"checks"}}))
 }
 
@@ -78,7 +78,7 @@ func TestTools(t *testing.T) {
 	call(t, cs, "create_check", map[string]any{"name": "neither"}, true, nil)
 
 	var list struct {
-		Checks []mcpserver.CheckSummary
+		Checks []api.Check
 		Counts map[string]int
 	}
 	f.AddCheck("nightly backup")
@@ -87,7 +87,7 @@ func TestTools(t *testing.T) {
 		t.Fatalf("list %+v", list)
 	}
 	var all struct {
-		Checks  []mcpserver.CheckSummary
+		Checks  []api.Check
 		Matched int
 	}
 	call(t, cs, "list_checks", map[string]any{"limit": 1}, false, &all)
@@ -171,6 +171,9 @@ func TestReadOnly(t *testing.T) {
 	defer f.Close()
 	cs := connect(t, f, true)
 	has(t, toolNames(t, cs), append([]string{"whoami"}, byHandRead...), byHandChange)
+	if s := cs.InitializeResult().Instructions; strings.Contains(s, "report_run") || !strings.Contains(s, "by its name or id") {
+		t.Errorf("instructions %s", s)
+	}
 }
 
 // A run is over when the tool is called, not once its check is found.
@@ -250,7 +253,7 @@ func TestStateFields(t *testing.T) {
 	call(t, cs, "report_run", map[string]any{"check": id, "event": "success", "metrics": map[string]any{"rows": 412}}, false, nil)
 	call(t, cs, "report_run", map[string]any{"check": id, "event": "start"}, false, nil)
 
-	var list struct{ Checks []mcpserver.CheckSummary }
+	var list struct{ Checks []api.Check }
 	call(t, cs, "list_checks", map[string]any{"status": "down"}, false, &list)
 	if len(list.Checks) != 1 || list.Checks[0].RunStartedAt == nil {
 		t.Fatalf("down with a run in progress: %+v", list)
@@ -284,7 +287,7 @@ func TestUnknownValues(t *testing.T) {
 	f.AddEvent(c.ID, api.Event{Kind: "sideways", Reason: "moonphase"})
 
 	var list struct {
-		Checks []mcpserver.CheckSummary
+		Checks []api.Check
 		Counts map[string]int
 	}
 	call(t, cs, "list_checks", map[string]any{"status": "sleeping"}, false, &list)
@@ -297,5 +300,51 @@ func TestUnknownValues(t *testing.T) {
 	call(t, cs, "list_events", map[string]any{"check": "job"}, false, &events)
 	if pings.Pings[0].Kind != "retry" || events.Events[0].Reason != "moonphase" {
 		t.Fatalf("%+v %+v", pings, events)
+	}
+}
+
+// internal/importer tests panics in tools.
+func TestPanicOutsideTools(t *testing.T) {
+	var heard string
+	o := mcpserver.Options{Panicked: func(_ context.Context, where string, value any, _ []byte) { heard = where + ": " + value.(string) }}
+	res, err := o.Catch(func(context.Context, string, mcp.Request) (mcp.Result, error) { panic("oops") })(t.Context(), "tools/list", nil)
+	if res != nil || err == nil || strings.Contains(err.Error(), "oops") || heard != "tools/list: oops" {
+		t.Errorf("%v, %v, heard %q", res, err, heard)
+	}
+}
+
+// Whatever the request is, the panic ends here.
+func TestPanicInOddCall(t *testing.T) {
+	for _, req := range []mcp.Request{&mcp.CallToolRequest{}, (*mcp.CallToolRequest)(nil)} {
+		var heard string
+		o := mcpserver.Options{Panicked: func(_ context.Context, where string, _ any, _ []byte) { heard = where }}
+		res, err := o.Catch(func(context.Context, string, mcp.Request) (mcp.Result, error) { panic("oops") })(t.Context(), "tools/call", req)
+		if r, ok := res.(*mcp.CallToolResult); err != nil || !ok || !r.IsError || heard != "tools/call" {
+			t.Errorf("%v, %v, heard %q", res, err, heard)
+		}
+	}
+}
+
+// Old programs can still have a panic that recover returns nil for.
+func TestPanicWithNil(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	heard := false
+	o := mcpserver.Options{Panicked: func(context.Context, string, any, []byte) { heard = true }}
+	_, err := o.Catch(func(context.Context, string, mcp.Request) (mcp.Result, error) { panic(nil) })(t.Context(), "tools/list", nil)
+	if err == nil || !heard {
+		t.Errorf("%v, heard %v", err, heard)
+	}
+}
+
+// The key that the example takes from a call.
+func TestBearerKey(t *testing.T) {
+	for header, want := range map[string]string{"": "", "Bearer dbk_1": "dbk_1", "bearer  dbk_1 ": "dbk_1", "Basic dXNlcjpwYXNz": "", "dbk_1": "", "Bearer": "", "Bearerdbk_1": ""} {
+		req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: http.Header{"Authorization": {header}}}}
+		if got, err := bearerKey(t.Context(), req); got != want || err != nil {
+			t.Errorf("%q: %q, %v", header, got, err)
+		}
+	}
+	if got, err := bearerKey(t.Context(), &mcp.CallToolRequest{}); got != "" || err != nil {
+		t.Errorf("no extra: %q, %v", got, err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
@@ -80,6 +81,13 @@ func PingURL(base string, k Kind, rid string) (string, error) {
 // sent.
 func (p *Pinger) Ping(ctx context.Context, pingURL string, k Kind, rid string, body []byte) error {
 	return p.PingAt(ctx, time.Now(), pingURL, k, rid, body, nil)
+}
+
+// NewRunID returns a random run id.
+func NewRunID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // MaxMetrics is how many metrics one ping may carry.
@@ -204,6 +212,8 @@ func (p *Pinger) once(ctx context.Context, u string, body []byte) (retry bool, e
 		return false, fmt.Errorf("ping: unknown ping URL (HTTP 404): was the check deleted?")
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 		return true, fmt.Errorf("ping: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	case resp.StatusCode >= 300 && resp.StatusCode <= 399:
+		return false, &Error{Status: resp.StatusCode, Message: "ping: " + redirects}
 	default:
 		return false, &Error{Status: resp.StatusCode, Message: "ping: " + strings.TrimSpace(string(msg))}
 	}

@@ -2,14 +2,8 @@ package mcpserver
 
 import "github.com/modelcontextprotocol/go-sdk/mcp"
 
-// NewFrom is New with the tools of another API description.
-func NewFrom(o Options, description []byte) (*mcp.Server, error) {
-	ops, err := apiTools(description)
-	if err != nil {
-		return nil, err
-	}
-	return newServer(o, ops), nil
-}
+// Catch is catch.
+func (o Options) Catch(next mcp.MethodHandler) mcp.MethodHandler { return o.catch(next) }
 
 // Money is money.
 var Money = money

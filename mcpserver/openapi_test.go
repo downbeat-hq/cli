@@ -16,9 +16,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/downbeat-hq/cli/internal/api"
 	"github.com/downbeat-hq/cli/internal/fake"
-	"github.com/downbeat-hq/cli/internal/mcpserver"
+	"github.com/downbeat-hq/cli/internal/openapi"
+	"github.com/downbeat-hq/cli/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -60,11 +60,7 @@ type schema struct {
 
 func embedded(t *testing.T) (doc, []byte) {
 	t.Helper()
-	b, err := os.ReadFile("openapi.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return parse(t, b), b
+	return parse(t, openapi.JSON), openapi.JSON
 }
 
 // everyDescription runs a test on the embedded description, and on one with
@@ -205,22 +201,37 @@ func describedFake(t *testing.T, description []byte, o mcpserver.Options) (*fake
 		t.Fatal(err)
 	}
 	t.Cleanup(f.Close)
-	o.Client, o.Pinger = api.New(f.URL, fake.Key, "test"), api.NewPinger("test")
-	s, err := mcpserver.NewFrom(o, description)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return f, connectTo(t, s)
+	o.BaseURL = f.URL
+	return f, connectTo(t, server(t, description, o))
 }
 
 // offered starts a server that can reach nothing, to look at its tools.
 func offered(t *testing.T, description []byte, o mcpserver.Options) *mcp.ClientSession {
 	t.Helper()
-	s, err := mcpserver.NewFrom(o, description)
+	return connectTo(t, server(t, description, o))
+}
+
+// server builds a server whose callers all have the fake's key, unless o says
+// otherwise.
+func server(t *testing.T, description []byte, o mcpserver.Options) *mcp.Server {
+	t.Helper()
+	if o.Key == nil && o.Transport == nil {
+		o.Key = func(context.Context, *mcp.CallToolRequest) (string, error) { return fake.Key, nil }
+	}
+	s, err := load(t, description).Server(o)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return connectTo(t, s)
+	return s
+}
+
+func load(t *testing.T, description []byte) *mcpserver.Tools {
+	t.Helper()
+	all, err := mcpserver.Load(description)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return all
 }
 
 func tools(t *testing.T, cs *mcp.ClientSession) map[string]*mcp.Tool {
@@ -640,7 +651,7 @@ func TestNewOperations(t *testing.T) {
 			{"schema": {"properties": {"things": {"items": {"properties": {"name": {}}}}}}}}}}}},
 			"/api/v1/things/{id}": {"delete": {"operationId": "deleteThing", "summary": "s", "tags": ["T"], "parameters": [` + id + `]}}}`},
 	} {
-		if _, err := mcpserver.NewFrom(mcpserver.Options{}, []byte(`{"paths": `+c[1]+`}`)); err == nil || !strings.Contains(err.Error(), c[0]) {
+		if _, err := mcpserver.Load([]byte(`{"paths": ` + c[1] + `}`)); err == nil || !strings.Contains(err.Error(), c[0]) {
 			t.Errorf("want %q, got %v", c[0], err)
 		}
 	}
@@ -651,7 +662,7 @@ func TestNewOperations(t *testing.T) {
 		"not a JSON object":           `{"/api/v1/things": {"post": {"operationId": "upload", "summary": "s", "tags": ["T"], "requestBody": {"content": {"text/plain": {}}}}}}`,
 		"needs an operationId":        `{"/api/v1/things": {"get": {"summary": "s", "tags": ["T"]}}}`,
 	} {
-		if _, err := mcpserver.NewFrom(mcpserver.Options{}, []byte(`{"paths": `+paths+`}`)); err == nil || !strings.Contains(err.Error(), what) {
+		if _, err := mcpserver.Load([]byte(`{"paths": ` + paths + `}`)); err == nil || !strings.Contains(err.Error(), what) {
 			t.Errorf("want %q, got %v", what, err)
 		}
 	}
@@ -792,17 +803,18 @@ func testReadOnlyAndOnly(t *testing.T, d doc, b []byte) {
 }
 
 func TestParseAreas(t *testing.T) {
+	all := load(t, openapi.JSON)
 	want := []string{"checks", "channels", "maintenance", "status-pages", "kubernetes", "people", "service-accounts", "billing", "account"}
 	for _, a := range want {
-		if !slices.Contains(mcpserver.Areas(), a) {
-			t.Errorf("no area %s in %v", a, mcpserver.Areas())
+		if !slices.Contains(all.Areas(), a) {
+			t.Errorf("no area %s in %v", a, all.Areas())
 		}
 	}
-	if got, err := mcpserver.ParseAreas("checks, Status-Pages"); err != nil || !slices.Equal(got, []string{"checks", "status-pages"}) {
+	if got, err := all.ParseAreas("checks, Status-Pages"); err != nil || !slices.Equal(got, []string{"checks", "status-pages"}) {
 		t.Errorf("%v %v", got, err)
 	}
 	for _, s := range []string{"", "checks,", "chanels"} {
-		if _, err := mcpserver.ParseAreas(s); err == nil || !strings.Contains(err.Error(), strings.Join(mcpserver.Areas(), ", ")) {
+		if _, err := all.ParseAreas(s); err == nil || !strings.Contains(err.Error(), strings.Join(all.Areas(), ", ")) {
 			t.Errorf("%q: %v", s, err)
 		}
 	}
@@ -889,5 +901,88 @@ func TestAnswersOfCheckTools(t *testing.T) {
 		for _, m := range missing(c.tool, want, any(got)) {
 			t.Error(m)
 		}
+	}
+}
+
+// Missing finds what the tools written by hand do not know. It compares names;
+// testCheckFields and TestAnswersOfCheckTools compare what is sent and returned.
+func TestMissing(t *testing.T) {
+	missing := func(b []byte) []string {
+		t.Helper()
+		got, err := load(t, b).Missing()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	everyDescription(t, func(t *testing.T, _ doc, b []byte) {
+		if got := missing(b); len(got) > 0 {
+			t.Errorf("missing:\n%s", strings.Join(got, "\n"))
+		}
+	})
+
+	var api map[string]any
+	if err := json.Unmarshal(openapi.JSON, &api); err != nil {
+		t.Fatal(err)
+	}
+	at := func(path ...string) map[string]any {
+		m := api
+		for _, k := range path {
+			m = m[k].(map[string]any)
+		}
+		return m
+	}
+	fields := func(schema string) map[string]any { return at("components", "schemas", schema, "properties") }
+	text := map[string]any{"type": "string"}
+	fields("NewCheck")["owner"] = text
+	fields("Assertion")["unit"] = text
+	fields("EmailKeywordsInput")["skip"] = text
+	fields("Kubernetes")["zone"] = text
+	fields("PingDetail")["truncated"] = text
+	fields("Delivery")["tries"] = text
+	fields("Me")["team"] = text
+	kind := fields("Channel")["kind"].(map[string]any)
+	kind["enum"] = append(kind["enum"].([]any), "pager")
+	list := at("paths", "/api/v1/checks/{id}/events", "get")
+	list["parameters"] = append(list["parameters"].([]any), map[string]any{"name": "since", "in": "query", "schema": text})
+	for _, p := range list["parameters"].([]any) { // a schema by its name
+		if p := p.(map[string]any); p["name"] == "limit" {
+			p["schema"] = map[string]any{"$ref": "#/components/schemas/Limit"}
+		}
+	}
+	at("components", "schemas")["Limit"] = map[string]any{"properties": map[string]any{"unit": text}}
+	ping := at("paths", "/ping/{key}/log", "post")
+	ping["parameters"] = append(ping["parameters"].([]any), map[string]any{"name": "level", "in": "query", "schema": text})
+	delete(at("paths"), "/api/v1/checks/{id}/pause")
+	b, _ := json.Marshal(api)
+	want := []string{
+		"create_check does not take assertions.unit (createCheck)",
+		"create_check does not take email_keywords.skip (createCheck)",
+		"create_check does not take owner (createCheck)",
+		"create_check does not return assertions.unit (createCheck)",
+		"create_check does not return kubernetes.zone (createCheck)",
+		"get_check does not return assertions.unit (getCheck)",
+		"get_check does not return kubernetes.zone (getCheck)",
+		"whoami does not return team (getMe)",
+		"get_output does not return truncated (getPing)",
+		"list_events does not take limit.unit (listEvents)",
+		"list_events does not take since (listEvents)",
+		"list_events does not return events.alerts.tries (listEvents)",
+		"pause_check: the description has no operation pauseCheck",
+		"report_run does not take level (pingLog)",
+		"resume_check does not return assertions.unit (resumeCheck)",
+		"resume_check does not return kubernetes.zone (resumeCheck)",
+		"update_check does not take assertions.unit (updateCheck)",
+		"update_check does not take email_keywords.skip (updateCheck)",
+		"update_check does not return assertions.unit (updateCheck)",
+		"update_check does not return kubernetes.zone (updateCheck)",
+		"create_check does not mention pager at channel_ids",
+		"update_check does not mention pager at channel_ids",
+	}
+	if got := missing(b); !slices.Equal(got, want) {
+		t.Errorf("missing:\n%s", strings.Join(got, "\n"))
+	}
+	if got := missing([]byte(`{}`)); len(got) != 17 || !strings.Contains(got[16], "kinds of channel") {
+		t.Errorf("an empty description: %q", got)
 	}
 }

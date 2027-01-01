@@ -2,7 +2,6 @@ package mcpserver
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -11,19 +10,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 
-	"github.com/downbeat-hq/cli/internal/api"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-// openapiJSON is the public description of the API, as the app serves it at
-// /api/v1/openapi.json. Every operation in it becomes a tool, unless leftOut
-// names it. CLAUDE.md says how to refresh it.
-//
-//go:embed openapi.json
-var openapiJSON []byte
 
 // An exception is why an operation gets no tool made from the description.
 type exception struct {
@@ -71,18 +61,6 @@ func areaOf(tag string) string {
 	return strings.ReplaceAll(strings.ToLower(tag), " ", "-")
 }
 
-// described returns the tools made from the embedded description.
-var described = sync.OnceValues(func() ([]*apiTool, error) { return apiTools(openapiJSON) })
-
-// Areas lists the areas that --only can name.
-func Areas() []string {
-	ops, err := described()
-	if err != nil {
-		panic(err) // as in New
-	}
-	return areasOf(ops)
-}
-
 // areasOf lists the areas of ops in the order of the description, those of the
 // tools written by hand first.
 func areasOf(ops []*apiTool) []string {
@@ -95,18 +73,28 @@ func areasOf(ops []*apiTool) []string {
 	return areas
 }
 
-// ParseAreas reads areas separated by commas.
-func ParseAreas(s string) ([]string, error) {
-	known := Areas()
+// Areas lists the areas that Options.Only can name.
+func (t *Tools) Areas() []string { return areasOf(t.ops) }
+
+// ParseAreas reads areas separated by commas, for Options.Only.
+func (t *Tools) ParseAreas(s string) ([]string, error) {
 	var out []string
 	for a := range strings.SplitSeq(s, ",") {
 		a = strings.ToLower(strings.TrimSpace(a))
-		if !slices.Contains(known, a) {
-			return nil, fmt.Errorf("unknown area %q: use one or more of %s", a, strings.Join(known, ", "))
+		if err := t.known(a); err != nil {
+			return nil, err
 		}
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+// known is an error when there is no such area.
+func (t *Tools) known(area string) error {
+	if all := t.Areas(); !slices.Contains(all, area) {
+		return fmt.Errorf("unknown area %q: use one or more of %s", area, strings.Join(all, ", "))
+	}
+	return nil
 }
 
 // ---- the description ----
@@ -316,13 +304,9 @@ type nameSource struct {
 	field string // what it is known by: name, title or email
 }
 
-// apiTools makes a tool for each operation of the description doc that is not
-// in leftOut and does not change billing.
-func apiTools(doc []byte) ([]*apiTool, error) {
-	var d description
-	if err := json.Unmarshal(doc, &d); err != nil {
-		return nil, fmt.Errorf("the API description: %w", err)
-	}
+// tools makes a tool for each operation that is not in leftOut and does not
+// change billing.
+func (d *description) tools() ([]*apiTool, error) {
 	var ops []*operation
 	for _, path := range slices.Sorted(maps.Keys(d.Paths)) {
 		for _, method := range slices.Sorted(maps.Keys(d.Paths[path])) {
@@ -565,9 +549,17 @@ func readable(props object) string {
 
 // ---- calls ----
 
+// calls lists the operations that a call of the tool sends.
+func (t *apiTool) calls() []string {
+	if t.confirm != nil {
+		return []string{t.op.ID, t.confirm.from.ID}
+	}
+	return []string{t.op.ID}
+}
+
 // call sends the operation with the arguments in, which fit the tool's input
 // schema, and returns the API's answer.
-func (t *apiTool) call(ctx context.Context, c *api.Client, in map[string]json.RawMessage) (any, error) {
+func (t *apiTool) call(ctx context.Context, cl *client, in map[string]json.RawMessage) (any, error) {
 	path, err := fill(t.op.path, in)
 	if err != nil {
 		return nil, err
@@ -599,7 +591,7 @@ func (t *apiTool) call(ctx context.Context, c *api.Client, in map[string]json.Ra
 	}
 	done := object{"done": t.op.Summary}
 	if t.confirm != nil {
-		name, err := t.confirm.read(ctx, c, in)
+		name, err := t.confirm.read(ctx, cl, in)
 		if err != nil {
 			return nil, err
 		}
@@ -608,7 +600,7 @@ func (t *apiTool) call(ctx context.Context, c *api.Client, in map[string]json.Ra
 		}
 		done[t.confirm.field] = name
 	}
-	out, err := c.Call(ctx, t.op.method, path, body)
+	out, err := cl.Call(ctx, t.op.method, path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -622,12 +614,12 @@ func (t *apiTool) call(ctx context.Context, c *api.Client, in map[string]json.Ra
 }
 
 // read returns the name of what the arguments in point at.
-func (n *nameSource) read(ctx context.Context, c *api.Client, in map[string]json.RawMessage) (string, error) {
+func (n *nameSource) read(ctx context.Context, cl *client, in map[string]json.RawMessage) (string, error) {
 	path, err := fill(n.from.path, in)
 	if err != nil {
 		return "", err
 	}
-	out, err := c.Call(ctx, n.from.method, path, nil)
+	out, err := cl.Call(ctx, n.from.method, path, nil)
 	if err != nil {
 		return "", err
 	}
