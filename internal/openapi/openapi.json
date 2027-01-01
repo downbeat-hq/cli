@@ -54,7 +54,7 @@
     },
     {
       "name": "Account",
-      "description": "Who the caller is, and what was done in the account."
+      "description": "Who the caller is, the account's name, and what was done in the account."
     }
   ],
   "paths": {
@@ -5498,6 +5498,102 @@
         }
       }
     },
+    "/api/v1/account": {
+      "patch": {
+        "operationId": "updateAccount",
+        "summary": "Rename the account",
+        "tags": [
+          "Account"
+        ],
+        "description": "The name tells people with several accounts which one they are in, and it is in the emails that invite someone or ask to confirm an alert address. Who am I returns it. A new account is named after the address of whoever made it.\n\nNeeds role: admin.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountPatch"
+              },
+              "example": {
+                "name": "Acme operations"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                },
+                "example": {
+                  "name": "Acme operations"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request body or a parameter is malformed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, unknown or revoked API key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's role cannot do this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Understood, but not valid; the error says why",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests: too many wrong API keys from one address (wait the seconds in Retry-After; a valid key is still served), or this endpoint's own limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the address may try a key again. Sent when the limit is on wrong API keys.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/members": {
       "get": {
         "operationId": "listMembers",
@@ -9125,6 +9221,38 @@
           "account",
           "role",
           "kind"
+        ],
+        "additionalProperties": false
+      },
+      "AccountPatch": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The new name: one line of 1 to 100 characters. Spaces around it are cut off.",
+            "examples": [
+              "Acme operations"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "Account": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The account's name, as kept.",
+            "examples": [
+              "Acme operations"
+            ]
+          }
+        },
+        "required": [
+          "name"
         ],
         "additionalProperties": false
       },
