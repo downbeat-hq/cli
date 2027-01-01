@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
@@ -80,6 +81,13 @@ func PingURL(base string, k Kind, rid string) (string, error) {
 // sent.
 func (p *Pinger) Ping(ctx context.Context, pingURL string, k Kind, rid string, body []byte) error {
 	return p.PingAt(ctx, time.Now(), pingURL, k, rid, body, nil)
+}
+
+// NewRunID returns a random run id.
+func NewRunID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // MaxMetrics is how many metrics one ping may carry.

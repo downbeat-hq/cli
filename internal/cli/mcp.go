@@ -47,9 +47,13 @@ func cmdMCP(ctx context.Context, args []string, env Env) error {
 	if c.APIKey == "" {
 		return api.ErrNoKey
 	}
-	s := tools.Server(mcpserver.Options{
-		Client: c, Pinger: api.NewPinger(UserAgent()), Version: Version, ReadOnly: *readOnly, Only: only,
+	s, err := tools.Server(mcpserver.Options{
+		Key:     func(context.Context, *mcp.CallToolRequest) (string, error) { return c.APIKey, nil },
+		BaseURL: c.BaseURL, UserAgent: UserAgent(), Version: Version, ReadOnly: *readOnly, Only: only,
 	})
+	if err != nil {
+		return err
+	}
 	err = s.Run(ctx, &mcp.StdioTransport{})
 	if errors.Is(err, context.Canceled) {
 		return nil

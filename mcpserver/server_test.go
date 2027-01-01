@@ -19,9 +19,7 @@ import (
 // connect returns a session with the tools for checks.
 func connect(t *testing.T, f *fake.Server, readOnly bool) *mcp.ClientSession {
 	t.Helper()
-	p := api.NewPinger("test")
-	p.Backoff = time.Millisecond
-	return connectTo(t, load(t, openapi.JSON).Server(mcpserver.Options{Client: api.New(f.URL, fake.Key, "test"), Pinger: p, Version: "test",
+	return connectTo(t, server(t, openapi.JSON, mcpserver.Options{BaseURL: f.URL, Version: "test",
 		ReadOnly: readOnly, Only: []string{"checks"}}))
 }
 
@@ -79,7 +77,7 @@ func TestTools(t *testing.T) {
 	call(t, cs, "create_check", map[string]any{"name": "neither"}, true, nil)
 
 	var list struct {
-		Checks []mcpserver.CheckSummary
+		Checks []api.Check
 		Counts map[string]int
 	}
 	f.AddCheck("nightly backup")
@@ -88,7 +86,7 @@ func TestTools(t *testing.T) {
 		t.Fatalf("list %+v", list)
 	}
 	var all struct {
-		Checks  []mcpserver.CheckSummary
+		Checks  []api.Check
 		Matched int
 	}
 	call(t, cs, "list_checks", map[string]any{"limit": 1}, false, &all)
@@ -251,7 +249,7 @@ func TestStateFields(t *testing.T) {
 	call(t, cs, "report_run", map[string]any{"check": id, "event": "success", "metrics": map[string]any{"rows": 412}}, false, nil)
 	call(t, cs, "report_run", map[string]any{"check": id, "event": "start"}, false, nil)
 
-	var list struct{ Checks []mcpserver.CheckSummary }
+	var list struct{ Checks []api.Check }
 	call(t, cs, "list_checks", map[string]any{"status": "down"}, false, &list)
 	if len(list.Checks) != 1 || list.Checks[0].RunStartedAt == nil {
 		t.Fatalf("down with a run in progress: %+v", list)
@@ -285,7 +283,7 @@ func TestUnknownValues(t *testing.T) {
 	f.AddEvent(c.ID, api.Event{Kind: "sideways", Reason: "moonphase"})
 
 	var list struct {
-		Checks []mcpserver.CheckSummary
+		Checks []api.Check
 		Counts map[string]int
 	}
 	call(t, cs, "list_checks", map[string]any{"status": "sleeping"}, false, &list)

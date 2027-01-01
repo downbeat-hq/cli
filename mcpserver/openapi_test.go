@@ -16,7 +16,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/downbeat-hq/cli/internal/api"
 	"github.com/downbeat-hq/cli/internal/fake"
 	"github.com/downbeat-hq/cli/internal/openapi"
 	"github.com/downbeat-hq/cli/mcpserver"
@@ -202,14 +201,28 @@ func describedFake(t *testing.T, description []byte, o mcpserver.Options) (*fake
 		t.Fatal(err)
 	}
 	t.Cleanup(f.Close)
-	o.Client, o.Pinger = api.New(f.URL, fake.Key, "test"), api.NewPinger("test")
-	return f, connectTo(t, load(t, description).Server(o))
+	o.BaseURL = f.URL
+	return f, connectTo(t, server(t, description, o))
 }
 
 // offered starts a server that can reach nothing, to look at its tools.
 func offered(t *testing.T, description []byte, o mcpserver.Options) *mcp.ClientSession {
 	t.Helper()
-	return connectTo(t, load(t, description).Server(o))
+	return connectTo(t, server(t, description, o))
+}
+
+// server builds a server whose callers all have the fake's key, unless o says
+// otherwise.
+func server(t *testing.T, description []byte, o mcpserver.Options) *mcp.Server {
+	t.Helper()
+	if o.Key == nil && o.Transport == nil {
+		o.Key = func(context.Context, *mcp.CallToolRequest) (string, error) { return fake.Key, nil }
+	}
+	s, err := load(t, description).Server(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 func load(t *testing.T, description []byte) *mcpserver.Tools {

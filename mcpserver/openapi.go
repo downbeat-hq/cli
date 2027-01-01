@@ -12,7 +12,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/downbeat-hq/cli/internal/api"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -549,7 +548,7 @@ func readable(props object) string {
 
 // call sends the operation with the arguments in, which fit the tool's input
 // schema, and returns the API's answer.
-func (t *apiTool) call(ctx context.Context, c *api.Client, in map[string]json.RawMessage) (any, error) {
+func (t *apiTool) call(ctx context.Context, cl *client, in map[string]json.RawMessage) (any, error) {
 	path, err := fill(t.op.path, in)
 	if err != nil {
 		return nil, err
@@ -581,7 +580,7 @@ func (t *apiTool) call(ctx context.Context, c *api.Client, in map[string]json.Ra
 	}
 	done := object{"done": t.op.Summary}
 	if t.confirm != nil {
-		name, err := t.confirm.read(ctx, c, in)
+		name, err := t.confirm.read(ctx, cl, in)
 		if err != nil {
 			return nil, err
 		}
@@ -590,7 +589,7 @@ func (t *apiTool) call(ctx context.Context, c *api.Client, in map[string]json.Ra
 		}
 		done[t.confirm.field] = name
 	}
-	out, err := c.Call(ctx, t.op.method, path, body)
+	out, err := cl.Call(ctx, t.op.method, path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -604,12 +603,12 @@ func (t *apiTool) call(ctx context.Context, c *api.Client, in map[string]json.Ra
 }
 
 // read returns the name of what the arguments in point at.
-func (n *nameSource) read(ctx context.Context, c *api.Client, in map[string]json.RawMessage) (string, error) {
+func (n *nameSource) read(ctx context.Context, cl *client, in map[string]json.RawMessage) (string, error) {
 	path, err := fill(n.from.path, in)
 	if err != nil {
 		return "", err
 	}
-	out, err := c.Call(ctx, n.from.method, path, nil)
+	out, err := cl.Call(ctx, n.from.method, path, nil)
 	if err != nil {
 		return "", err
 	}
