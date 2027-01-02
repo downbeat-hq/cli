@@ -620,6 +620,38 @@ func TestBrokenAssertion(t *testing.T) {
 	}
 }
 
+func TestUnconfirmedEmails(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("job")
+	c.AlertEmails = []string{"a@example.com", "b@example.com"}
+	if r := runCLI(t, f, nil, "", "checks", "get", "job"); r.code != 0 || strings.Contains(r.stdout, "Unconfirmed") {
+		t.Fatalf("all confirmed: %+v", r)
+	}
+	c.UnconfirmedEmails = []string{"b@example.com"}
+	r := runCLI(t, f, nil, "", "checks", "get", "job")
+	if r.code != 0 || !regexp.MustCompile(`(?m)^Alert emails +a@example.com, b@example.com\nUnconfirmed +b@example.com \(no alerts until confirmed\)$`).MatchString(r.stdout) {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestEventAlerts(t *testing.T) {
+	f := fake.New()
+	defer f.Close()
+	c := f.AddCheck("job")
+	f.AddEvent(c.ID, api.Event{Kind: "down", Reason: "missed", Muted: true})
+	// No alerts: the table is as it always was.
+	if got := lines(t, f, "checks", "events", "job"); len(got[0]) != 3 || len(got[1]) != 3 {
+		t.Fatalf("events %q", got)
+	}
+	f.AddEvent(c.ID, api.Event{Kind: "down", Reason: "failed", Alerts: []api.Delivery{
+		{Email: "a@example.com", Status: "sent"}, {ChannelID: 3, Status: "failed", Error: "the server answered HTTP 500"}}})
+	got := lines(t, f, "checks", "events", "job")
+	if len(got) != 3 || got[0][3] != "ALERTS" || got[1][3] != "a@example.com sent, channel 3 failed: the server answered HTTP 500" || got[2][3] != "-" {
+		t.Fatalf("events %q", got)
+	}
+}
+
 // Downbeat can add statuses, kinds and reasons: they are shown as they are.
 func TestUnknownValues(t *testing.T) {
 	f := fake.New()

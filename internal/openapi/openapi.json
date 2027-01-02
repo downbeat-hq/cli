@@ -2305,7 +2305,7 @@
         "tags": [
           "Pings"
         ],
-        "description": "The run succeeded. GET and HEAD do the same as POST, so a bare `curl URL` works; POST is the documented form.\n\nAn optional request body (the first 10 KB are kept) is stored with the ping, for log output. The answer is sent only after the ping is stored: 200 means it is safe, 503 means try again.\n\nTo try again without storing the ping twice, give it a pid: `curl -fsS -m 10 --retry 5 \"https://…/ping/KEY?pid=$(uuidgen)\"` sends the same pid each time.\n\n`/ping/{key}/success` is the same.",
+        "description": "The run succeeded. GET and HEAD do the same as POST, so a bare `curl URL` works; POST is the documented form.\n\nAn optional request body (the first 10 KB are kept) is stored with the ping, for log output. The answer is sent only after the ping is stored: 200 means it is safe, 503 means try again.\n\nTo try again without storing the ping twice, give it a pid: `curl -fsS -m 10 --retry 7 --retry-all-errors \"https://…/ping/KEY?pid=$(uuidgen)\"` sends the same pid each time and keeps trying for about two minutes. curl before 7.71 does not know `--retry-all-errors`: leave it out there.\n\n`/ping/{key}/success` is the same.",
         "parameters": [
           {
             "name": "key",
